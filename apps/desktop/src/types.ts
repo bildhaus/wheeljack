@@ -498,7 +498,7 @@ export type ProjectOpsStateRecord = Narrow<Wire.ProjectOpsStateRecord, { state: 
 
 export type OpsSchedulerConfig = Wire.OpsSchedulerConfig;
 
-export type OpsTaskLease = Narrow<Wire.OpsTaskLease, { state: "pending" | "claimed" | "completed" | "released" | "failed" | "expired" }>;
+export type OpsTaskLease = Wire.OpsTaskLease;
 
 export type AgentInteractionChoice = Wire.AgentInteractionChoiceDto;
 

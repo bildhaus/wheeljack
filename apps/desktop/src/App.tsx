@@ -236,7 +236,6 @@ import type {
   OpsState,
   OpsSteeringDirective,
   ProjectOpsStateRecord,
-  OpsSchedulerConfig,
   OpsTaskLease,
   PaneRuntime,
   PromptDelivery,
@@ -1402,7 +1401,7 @@ export function App() {
     const opsNode = nextCanvas.nodes.find((node) => node.kind === "ops_state");
     const [canonicalOps, schedulerConfig] = await Promise.all([
       callCore<ProjectOpsStateRecord | null>("ops_project_state_get", { projectId: nextCanvas.projectId }),
-      callCore<OpsSchedulerConfig | null>("ops_scheduler_status", { projectId: nextCanvas.projectId }),
+      callCore("ops_scheduler_status", { projectId: nextCanvas.projectId }),
     ]);
     const storedOps = parseOpsState(canonicalOps ? canonicalOps.state as unknown as JsonObject : opsNode?.data);
     const documents = projectDocumentsRef.current;
@@ -1453,7 +1452,7 @@ export function App() {
       await persistOpsQueued(nextOps, nextCanvas, activeProject, hydrated, visibleNodes, opsNode);
     }
     const activeSchedulerConfig = schedulerConfig?.enabled && schedulerConfig.canvasId !== nextCanvas.id
-      ? await callCore<OpsSchedulerConfig>("ops_scheduler_configure", {
+      ? await callCore("ops_scheduler_configure", {
           projectId: nextCanvas.projectId,
           canvasId: nextCanvas.id,
           enabled: true,
@@ -6301,7 +6300,7 @@ export function App() {
     const activeProject = projectRef.current;
     const activeCanvas = canvasRef.current;
     if (!activeProject || !activeCanvas) return;
-    const config = await callCore<OpsSchedulerConfig>("ops_scheduler_configure", {
+    const config = await callCore("ops_scheduler_configure", {
       projectId: activeProject.id,
       canvasId: activeCanvas.id,
       enabled,
@@ -6376,7 +6375,7 @@ export function App() {
     let lease: OpsTaskLease | null = null;
     let started = false;
     try {
-      lease = await callCore<OpsTaskLease | null>("ops_scheduler_claim", {
+      lease = await callCore("ops_scheduler_claim", {
         projectId: activeProject.id,
         ownerId: schedulerOwnerIdRef.current,
       });

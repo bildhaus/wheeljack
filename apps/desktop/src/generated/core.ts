@@ -6,6 +6,12 @@
 export type CoreCommands = {
   git_diff: { request: GitPathRequest, response: GitDiffDto },
   git_status: { request: GitStatusRequest, response: GitStatusDto },
+  ops_scheduler_claim: { request: OpsSchedulerClaimRequest, response: OpsTaskLease | null },
+  ops_scheduler_configure: { request: OpsSchedulerConfigureRequest, response: OpsSchedulerConfig },
+  ops_scheduler_finish: { request: OpsSchedulerFinishRequest, response: null },
+  ops_scheduler_heartbeat: { request: OpsSchedulerHeartbeatRequest, response: OpsTaskLease },
+  ops_scheduler_recover: { request: OpsSchedulerRecoverRequest, response: OpsTaskLease },
+  ops_scheduler_status: { request: OpsSchedulerProjectRequest, response: OpsSchedulerConfig | null },
   session_list: { request: SessionListRequest, response: Array<SessionHistoryItemDto> },
   session_search: { request: SessionSearchRequest, response: Array<SessionSearchResultDto> },
   session_transcript_page: { request: SessionTranscriptPageRequest, response: SessionTranscriptPageDto },
@@ -80,12 +86,6 @@ export type UntypedCoreCommand =
   | "intent_parse"
   | "ops_project_state_get"
   | "ops_project_state_save"
-  | "ops_scheduler_claim"
-  | "ops_scheduler_configure"
-  | "ops_scheduler_finish"
-  | "ops_scheduler_heartbeat"
-  | "ops_scheduler_recover"
-  | "ops_scheduler_status"
   | "ops_state_get"
   | "ops_state_save"
   | "orchestrator_harness_prompt"
@@ -319,7 +319,42 @@ export type LifecycleRunDto = { id: string, projectId: string, kind: string, sta
 
 export type LifecycleTask = { command: Array<string> | null, windows: Array<string> | null, macos: Array<string> | null, linux: Array<string> | null, cwd: string | null, env: { [key in string]: string }, url: string | null, timeoutSeconds: number | null, };
 
+export type OpsSchedulerClaimRequest = { projectId: string, 
+/**
+ * Identifies the WebView instance that will run the task.
+ */
+ownerId: string, };
+
 export type OpsSchedulerConfig = { projectId: string, canvasId: string, enabled: boolean, paused: boolean, concurrencyLimit: number, adapterId: string | null, updatedAt: string, };
+
+export type OpsSchedulerConfigureRequest = { projectId: string, canvasId: string, 
+/**
+ * Defaults to true.
+ */
+enabled?: boolean, paused?: boolean, 
+/**
+ * Defaults to 1; clamped to 1..=8.
+ */
+concurrencyLimit?: number | null, 
+/**
+ * The adapter scheduled agents launch with. Empty means the pane default.
+ */
+adapterId?: string | null, };
+
+export type OpsSchedulerFinishRequest = { leaseId: string, ownerId: string, 
+/**
+ * `completed`, `released`, or `failed`.
+ */
+state: string, };
+
+export type OpsSchedulerHeartbeatRequest = { leaseId: string, ownerId: string, };
+
+export type OpsSchedulerProjectRequest = { projectId: string, };
+
+/**
+ * Finishes a lease whose owner is gone, e.g. one claimed before a WebView reload.
+ */
+export type OpsSchedulerRecoverRequest = { leaseId: string, state: string, };
 
 export type OpsStateRecord = { canvasId: string, projectId: string, revision: number, state: JsonValue, updatedAt: string, };
 

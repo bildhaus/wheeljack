@@ -1225,24 +1225,6 @@ impl Core {
             "ops_project_state_save" => self
                 .ops_project_state_save(payload)
                 .map_err(CommandError::failed),
-            "ops_scheduler_configure" => self
-                .ops_scheduler_configure(payload)
-                .map_err(CommandError::failed),
-            "ops_scheduler_status" => self
-                .ops_scheduler_status(payload)
-                .map_err(CommandError::failed),
-            "ops_scheduler_claim" => self
-                .ops_scheduler_claim(payload)
-                .map_err(CommandError::failed),
-            "ops_scheduler_heartbeat" => self
-                .ops_scheduler_heartbeat(payload)
-                .map_err(CommandError::failed),
-            "ops_scheduler_finish" => self
-                .ops_scheduler_finish(payload)
-                .map_err(CommandError::failed),
-            "ops_scheduler_recover" => self
-                .ops_scheduler_recover(payload)
-                .map_err(CommandError::failed),
             "git_worktree_create" => self
                 .git_worktree_create(payload)
                 .map_err(CommandError::failed),
@@ -2167,25 +2149,16 @@ impl Core {
         )?)?)
     }
 
-    fn ops_scheduler_configure(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
-        let canvas_id = required_str(&payload, "canvasId")?;
-        let enabled = payload
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let paused = payload
-            .get("paused")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let concurrency_limit = payload
-            .get("concurrencyLimit")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .clamp(1, 8) as u8;
-        let adapter_id = payload
-            .get("adapterId")
-            .and_then(Value::as_str)
+    fn ops_scheduler_configure(
+        &self,
+        request: OpsSchedulerConfigureRequest,
+    ) -> Result<OpsSchedulerConfig> {
+        let project_id = required_field(&request.project_id, "projectId")?;
+        let canvas_id = required_field(&request.canvas_id, "canvasId")?;
+        let concurrency_limit = request.concurrency_limit.unwrap_or(1).clamp(1, 8) as u8;
+        let adapter_id = request
+            .adapter_id
+            .as_deref()
             .filter(|value| !value.trim().is_empty());
         let db = self.lock_db()?;
         let canvas_project: String = db.query_row(
@@ -2196,60 +2169,59 @@ impl Core {
         if canvas_project != project_id {
             bail!("canvas does not belong to the requested project");
         }
-        let config = configure_ops_scheduler(
+        configure_ops_scheduler(
             &db,
             project_id,
             canvas_id,
-            enabled,
-            paused,
+            request.enabled,
+            request.paused,
             concurrency_limit,
             adapter_id,
-        )?;
-        Ok(serde_json::to_value(config)?)
+        )
     }
 
-    fn ops_scheduler_status(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
+    fn ops_scheduler_status(
+        &self,
+        request: OpsSchedulerProjectRequest,
+    ) -> Result<Option<OpsSchedulerConfig>> {
+        let project_id = required_field(&request.project_id, "projectId")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(load_ops_scheduler_config(
-            &db, project_id,
-        )?)?)
+        load_ops_scheduler_config(&db, project_id)
     }
 
-    fn ops_scheduler_claim(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
-        let owner_id = required_str(&payload, "ownerId")?;
+    fn ops_scheduler_claim(
+        &self,
+        request: OpsSchedulerClaimRequest,
+    ) -> Result<Option<OpsTaskLease>> {
+        let project_id = required_field(&request.project_id, "projectId")?;
+        let owner_id = required_field(&request.owner_id, "ownerId")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(claim_ops_lease(
-            &db, project_id, owner_id,
-        )?)?)
+        claim_ops_lease(&db, project_id, owner_id)
     }
 
-    fn ops_scheduler_heartbeat(&self, payload: Value) -> Result<Value> {
-        let lease_id = required_str(&payload, "leaseId")?;
-        let owner_id = required_str(&payload, "ownerId")?;
+    fn ops_scheduler_heartbeat(
+        &self,
+        request: OpsSchedulerHeartbeatRequest,
+    ) -> Result<OpsTaskLease> {
+        let lease_id = required_field(&request.lease_id, "leaseId")?;
+        let owner_id = required_field(&request.owner_id, "ownerId")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(heartbeat_ops_lease(
-            &db, lease_id, owner_id,
-        )?)?)
+        heartbeat_ops_lease(&db, lease_id, owner_id)
     }
 
-    fn ops_scheduler_finish(&self, payload: Value) -> Result<Value> {
-        let lease_id = required_str(&payload, "leaseId")?;
-        let owner_id = required_str(&payload, "ownerId")?;
-        let state = required_str(&payload, "state")?;
+    fn ops_scheduler_finish(&self, request: OpsSchedulerFinishRequest) -> Result<()> {
+        let lease_id = required_field(&request.lease_id, "leaseId")?;
+        let owner_id = required_field(&request.owner_id, "ownerId")?;
+        let state = required_field(&request.state, "state")?;
         let db = self.lock_db()?;
-        finish_ops_lease(&db, lease_id, owner_id, state)?;
-        Ok(Value::Null)
+        finish_ops_lease(&db, lease_id, owner_id, state)
     }
 
-    fn ops_scheduler_recover(&self, payload: Value) -> Result<Value> {
-        let lease_id = required_str(&payload, "leaseId")?;
-        let state = required_str(&payload, "state")?;
+    fn ops_scheduler_recover(&self, request: OpsSchedulerRecoverRequest) -> Result<OpsTaskLease> {
+        let lease_id = required_field(&request.lease_id, "leaseId")?;
+        let state = required_field(&request.state, "state")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(recover_ops_lease(
-            &db, lease_id, state,
-        )?)?)
+        recover_ops_lease(&db, lease_id, state)
     }
 
     fn git_status(&self, request: GitStatusRequest) -> Result<GitStatusDto> {

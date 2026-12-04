@@ -1246,6 +1246,72 @@ pub struct SessionTranscriptPageRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+pub struct OpsSchedulerConfigureRequest {
+    pub project_id: String,
+    pub canvas_id: String,
+    /// Defaults to true.
+    #[serde(default = "default_true")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub enabled: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub paused: bool,
+    /// Defaults to 1; clamped to 1..=8.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub concurrency_limit: Option<u64>,
+    /// The adapter scheduled agents launch with. Empty means the pane default.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub adapter_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OpsSchedulerProjectRequest {
+    pub project_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OpsSchedulerClaimRequest {
+    pub project_id: String,
+    /// Identifies the WebView instance that will run the task.
+    pub owner_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OpsSchedulerHeartbeatRequest {
+    pub lease_id: String,
+    pub owner_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OpsSchedulerFinishRequest {
+    pub lease_id: String,
+    pub owner_id: String,
+    /// `completed`, `released`, or `failed`.
+    pub state: String,
+}
+
+/// Finishes a lease whose owner is gone, e.g. one claimed before a WebView reload.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OpsSchedulerRecoverRequest {
+    pub lease_id: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct TerminalSearchRequest {
     pub session_id: String,
     pub query: String,

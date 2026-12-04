@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::dto::*;
+use crate::ops_runtime::{OpsSchedulerConfig, OpsTaskLease};
 use crate::protocol::CommandError;
 use crate::terminal_runtime::{TerminalFrame, TerminalSearchResult};
 use crate::Core;
@@ -74,6 +75,12 @@ macro_rules! typed_commands {
 typed_commands! {
     "git_diff" => git_diff(GitPathRequest) -> GitDiffDto;
     "git_status" => git_status(GitStatusRequest) -> GitStatusDto;
+    "ops_scheduler_claim" => ops_scheduler_claim(OpsSchedulerClaimRequest) -> Option<OpsTaskLease>;
+    "ops_scheduler_configure" => ops_scheduler_configure(OpsSchedulerConfigureRequest) -> OpsSchedulerConfig;
+    "ops_scheduler_finish" => ops_scheduler_finish(OpsSchedulerFinishRequest) -> ();
+    "ops_scheduler_heartbeat" => ops_scheduler_heartbeat(OpsSchedulerHeartbeatRequest) -> OpsTaskLease;
+    "ops_scheduler_recover" => ops_scheduler_recover(OpsSchedulerRecoverRequest) -> OpsTaskLease;
+    "ops_scheduler_status" => ops_scheduler_status(OpsSchedulerProjectRequest) -> Option<OpsSchedulerConfig>;
     "session_list" => session_list(SessionListRequest) -> Vec<SessionHistoryItemDto>;
     "session_search" => session_search(SessionSearchRequest) -> Vec<SessionSearchResultDto>;
     "session_transcript_page" => session_transcript_page(SessionTranscriptPageRequest) -> SessionTranscriptPageDto;
