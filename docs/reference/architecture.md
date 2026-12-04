@@ -238,6 +238,19 @@ shadow copies and must not become writable mirrors.
 inside synchronous handlers; refs assigned during render are fresh but make the render
 impure. Prefer a store over adding either.
 
+### Scheduler leases
+
+The core decides which Plan tasks run. Its scheduler thread offers a task as a `pending`
+lease (`ops:scheduler-lease`); the WebView claims it, starts the agent pane, and records
+the lease id on that pane as `schedulerLeaseId`. From then on the core keeps the lease
+alive for as long as that pane has a running session, and expires it once the session
+has ended and no heartbeat arrives.
+
+The WebView still heartbeats and reports the outcome, but it is not what holds the
+concurrency limit. A reload gives it a new owner id and a hidden window throttles its
+timers; either used to let a lease expire under a working agent, which freed the slot
+and started one agent more than the limit allowed.
+
 ## Pure logic modules
 
 These are dependency-free, individually tested, and should be reused rather than
@@ -248,6 +261,7 @@ reimplemented inside a component:
 | `agentRuntime.ts` | agent status transitions, message reconciliation, capabilities |
 | `agentComposition.ts` | durable per-agent drafts, attachments, and scroll state |
 | `opsOrchestration.ts` | Plan/Ops scheduling, persistence, and conflict decisions |
+| `opsCoordination.ts` | Plan transitions driven by agents: coordination events, pause and orchestration actions |
 | `opsPresence.ts`, `opsFloor.ts`, `opsRunGraph.ts`, `opsTimeline.ts` | Plan board derivation |
 | `attention.ts` | inbox / pending-interaction derivation |
 | `splitTree.ts` | recursive pane split tree |
@@ -256,6 +270,7 @@ reimplemented inside a component:
 | `agentSettings.ts` | agent profiles, launch arguments, and autonomy policy from saved settings |
 | `agentProposals.ts` | parsers for the structured proposals agents emit in replies |
 | `uiPreferences.ts` | preference normalisation and theme resolution |
+| `useTerminalMetrics.ts` | diagnostics-footer samples, kept in refs and summarised on a throttle |
 | `shortcuts.ts`, `theme.ts`, `themeImport.ts` | bindings and theming |
 
 ## Terminal rendering

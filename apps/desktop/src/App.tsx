@@ -9,7 +9,6 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import Markdown from "react-markdown";
 import { Toast } from "radix-ui";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke, isTauri } from "@tauri-apps/api/core";
@@ -103,7 +102,6 @@ import {
   mergeProjectDocuments,
   mergeConcurrentOpsState,
   mergeProjectSpecificationDocuments,
-  parseOpsRunProgress,
   parseOpsState,
   recoverOpsVerificationRuns,
   renderKanban,
@@ -144,7 +142,7 @@ import {
 } from "./bots";
 import type { SpecialistDialogAction, SpecialistDialogRequest, SpecialistReadiness } from "./SpecialistProposalDialog";
 import { RunStateBadge } from "./RunStateBadge";
-import { resolveRunState, visibleRunStateDetail } from "./runState";
+import { visibleRunStateDetail } from "./runState";
 import { CommandPalette, type CommandPaletteItem } from "./CommandPalette";
 import { ProviderMark } from "./ProviderMark";
 import { DotMatrixLoader } from "./DotMatrixLoader";
@@ -240,7 +238,6 @@ import type {
   ProjectOpsStateRecord,
   OpsSchedulerConfig,
   OpsTaskLease,
-  OpsTaskEvent,
   PaneRuntime,
   PromptDelivery,
   Project,
@@ -283,9 +280,7 @@ import {
   parseAgentControlRequests,
   parseAgentTaskCardProposals,
   parseOpsDecompositionProposal,
-  parseOpsTaskContractProposal,
   parseProjectDocumentProposals,
-  withoutOpsTaskContractProposal,
   type AgentProjectDocumentProposal,
   type AgentTaskCardProposal,
 } from "./agentProposals";
@@ -296,27 +291,30 @@ import {
   resolvedTheme,
   utilityPanelSelection,
 } from "./uiPreferences";
+import {
+  appendOpsTaskEvent,
+  applyCoordinationEvents,
+  applyOpsOrchestration,
+  applyOpsPauseRequest,
+  normalizeOpsAgentIdentities,
+  opsAgentAliases,
+  rollbackOptimisticOpsAgentStart,
+  type OpsAgentRole,
+} from "./opsCoordination";
+import { ProjectDocumentReviewDialog, projectDocumentName, type PendingDocumentWrite } from "./ProjectDocumentReviewDialog";
+import { useTerminalMetrics } from "./useTerminalMetrics";
 import { message, numberValue, stringValue } from "./values";
 
 // These helpers lived in this file; tests and surfaces still import them from here.
 export * from "./agentProposals";
 export * from "./agentSettings";
 export * from "./uiPreferences";
+export * from "./opsCoordination";
+export { parseProjectDocumentDiff } from "./ProjectDocumentReviewDialog";
 
 /** Session history rows. The core stores intent as text; the shell knows its two values. */
 function listSessions(limit: number): Promise<SessionHistoryItem[]> {
   return callCore("session_list", { limit }).then((rows) => rows as SessionHistoryItem[]);
-}
-
-interface GateMetrics {
-  events: number;
-  protocolUpdates: number;
-  sequenceGaps: number;
-  framePaints: number[];
-  inputPaints: number[];
-  resizePaints: number[];
-  coreFrameBuilds: number[];
-  startedAt: number;
 }
 
 function DevToolsContextItem() {
@@ -329,13 +327,6 @@ interface ConfirmationRequest {
   message: string;
   confirmLabel?: string;
   resolve: (confirmed: boolean) => void;
-}
-
-interface PendingDocumentWrite {
-  title: string;
-  projectPath: string;
-  writes: ProjectDocumentWrite[];
-  preview: ProjectDocumentWritePreview;
 }
 
 interface AgentDocumentRequest {
@@ -405,7 +396,6 @@ interface BotSpawnContext {
   profile?: BotProfile;
 }
 
-type OpsAgentRole = "worker" | "reviewer";
 
 interface SpecialistDialogState extends SpecialistDialogRequest {
   launch?: {
@@ -430,27 +420,6 @@ interface ErrorToast {
   open: boolean;
 }
 
-const freshMetrics = (): GateMetrics => ({
-  events: 0,
-  protocolUpdates: 0,
-  sequenceGaps: 0,
-  framePaints: [],
-  inputPaints: [],
-  resizePaints: [],
-  coreFrameBuilds: [],
-  startedAt: performance.now(),
-});
-
-const MAX_METRIC_SAMPLES = 4000;
-
-/** Diagnostics samples are a sliding window; an unbounded array leaks for the session's lifetime. */
-function pushMetricSample(samples: number[], value: number) {
-  samples.push(value);
-  if (samples.length > MAX_METRIC_SAMPLES) samples.splice(0, samples.length - MAX_METRIC_SAMPLES / 2);
-}
-
-// Restored terminal screens travel beside the runtime map they belong to until that
-// map is committed; see hydrateRuntimes.
 const hydratedTerminalFrames = new WeakMap<Record<string, PaneRuntime>, Map<string, TerminalFrame>>();
 
 export const DESKTOP_ONBOARDING_VERSION = 1;
@@ -552,10 +521,17 @@ export function App() {
   const [shortcuts, setShortcuts] = useState<ShortcutBindings>({ ...defaultShortcutBindings });
   const [compactWindow, setCompactWindow] = useState(false);
   const [smokeDiagnostics, setSmokeDiagnostics] = useState(false);
-  // Paint and round-trip samples only feed the diagnostics footer. Collecting them
-  // in a normal session re-rendered the shell on every keystroke echo.
-  const diagnosticsEnabledRef = useRef<boolean>(import.meta.env.DEV);
-  diagnosticsEnabledRef.current = import.meta.env.DEV || smokeDiagnostics;
+  const {
+    summary: metricSummary,
+    recordEvent: recordMetricEvent,
+    recordProtocolUpdate,
+    recordCoreFrameBuild,
+    recordInputSent,
+    recordPaint,
+    recordResizePaint,
+    refresh: refreshMetrics,
+    reset: resetMetrics,
+  } = useTerminalMetrics(import.meta.env.DEV || smokeDiagnostics);
   const [updateSmokeMode, setUpdateSmokeMode] = useState<"healthy" | "rollback" | null>(null);
   const [reviewCard, setReviewCard] = useState<OpsCard>();
   const [reviewEvidenceReady, setReviewEvidenceReady] = useState(false);
@@ -593,8 +569,6 @@ export function App() {
     setErrorToasts((current) => current.map((item) => item.id === toast.id ? { ...item, open: false } : item));
     setCurrentError((current) => current === toast.message ? "" : current);
   }, []);
-  const [metricVersion, setMetricVersion] = useState(0);
-  const sequenceRef = useRef<number | undefined>(undefined);
   const parseTimersRef = useRef<Record<string, number>>({});
   const pendingParsesRef = useRef<Record<string, { runtime: PaneRuntime; lines: string[] }>>({});
   const parseVersionsRef = useRef<Record<string, number>>({});
@@ -635,9 +609,6 @@ export function App() {
   const autoCloseTaskAgentQueueRef = useRef<Promise<void>>(Promise.resolve());
   const steeringDeliveryIdsRef = useRef(new Set<string>());
   const pendingAgentCallsignsRef = useRef(new Set<string>());
-  const metricsRef = useRef(freshMetrics());
-  const inputSentAtRef = useRef<Record<string, number>>({});
-  const metricPaintCountRef = useRef(0);
   const writeQueuesRef = useRef<Record<string, Promise<void>>>({});
   const agentCompositionTimersRef = useRef<Record<string, number>>({});
   const pendingAgentCompositionsRef = useRef<Record<string, {
@@ -1036,15 +1007,7 @@ export function App() {
 
   const handleCoreEvent = useCallback(
     (envelope: CoreEventEnvelope) => {
-      const metrics = metricsRef.current;
-      metrics.events++;
-      if (
-        sequenceRef.current !== undefined &&
-        envelope.sequence !== sequenceRef.current + 1
-      ) {
-        metrics.sequenceGaps++;
-      }
-      sequenceRef.current = envelope.sequence;
+      recordMetricEvent(envelope.sequence);
       if (envelope.event === "updater:progress") {
         updater.onProgress(envelope.payload as unknown as UpdateProgress);
       } else if (envelope.event === "usage:updated") {
@@ -1081,9 +1044,7 @@ export function App() {
         });
       } else if (envelope.event === "terminal:frame") {
         const frame = envelope.payload as unknown as TerminalFrame;
-        if (frame.metrics && diagnosticsEnabledRef.current) {
-          pushMetricSample(metrics.coreFrameBuilds, frame.metrics.frameBuildMs);
-        }
+        if (frame.metrics) recordCoreFrameBuild(frame.metrics.frameBuildMs);
         const runtime = Object.values(currentRuntimes()).find(
           (candidate) => (candidate.terminalSessionId ?? candidate.sessionId) === frame.sessionId,
         );
@@ -1100,7 +1061,7 @@ export function App() {
           });
         }
       } else if (envelope.event === "agent:protocol-update") {
-        metrics.protocolUpdates++;
+        recordProtocolUpdate();
         const sessionId = stringValue(envelope.payload, "sessionId");
         const runtimeInstanceId = stringValue(envelope.payload, "runtimeInstanceId");
         const seq = numberValue(envelope.payload, "seq");
@@ -1248,11 +1209,8 @@ export function App() {
           });
         }
       }
-      if (metrics.events === 1 || metrics.events % 30 === 0) {
-        setMetricVersion((value) => value + 1);
-      }
     },
-    [applyStructuredParse, setError, updater],
+    [applyStructuredParse, recordCoreFrameBuild, recordMetricEvent, recordProtocolUpdate, setError, updater],
   );
 
   useEffect(() => {
@@ -2663,7 +2621,7 @@ export function App() {
   const terminalWrite = (runtime: PaneRuntime, data: string | Uint8Array) => {
     const sessionId = runtime.terminalSessionId ?? (!runtime.structured ? runtime.sessionId : undefined);
     if (!sessionId) return;
-    if (diagnosticsEnabledRef.current) inputSentAtRef.current[sessionId] = performance.now();
+    recordInputSent(sessionId);
     const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
     const previous = writeQueuesRef.current[sessionId] ?? Promise.resolve();
     const pending = previous.catch(() => undefined).then(() => callCore<void>("pty_write", {
@@ -3364,14 +3322,6 @@ export function App() {
     return () => window.removeEventListener("keydown", handleShortcut, true);
   });
 
-  const resetMetrics = () => {
-    metricsRef.current = freshMetrics();
-    metricPaintCountRef.current = 0;
-    inputSentAtRef.current = {};
-    sequenceRef.current = undefined;
-    setMetricVersion((value) => value + 1);
-  };
-
   const runSixSessionGate = async () => {
     if (!canvas || !project) return;
     setBusy(true);
@@ -3405,7 +3355,7 @@ export function App() {
       for (const runtime of Object.values(createdRuntimes)) {
         terminalWrite(runtime, stressCommand(coreStatus?.platform ?? "windows"));
       }
-      setMetricVersion((value) => value + 1);
+      refreshMetrics();
     } catch (cause) {
       setError(`Six-session gate stopped after ${createdNodes.length} sessions: ${message(cause)}`);
       if (createdNodes.length) {
@@ -3417,54 +3367,6 @@ export function App() {
       setBusy(false);
     }
   };
-
-  const recordPaint = useCallback((runtime: PaneRuntime, milliseconds: number) => {
-    if (!diagnosticsEnabledRef.current) return;
-    const metrics = metricsRef.current;
-    const now = performance.now();
-    let measuredRoundTrip = false;
-    pushMetricSample(metrics.framePaints, milliseconds);
-    const inputKey = runtime.terminalSessionId ?? runtime.sessionId;
-    const inputSentAt = inputSentAtRef.current[inputKey];
-    if (inputSentAt !== undefined) {
-      pushMetricSample(metrics.inputPaints, now - inputSentAt);
-      delete inputSentAtRef.current[inputKey];
-      measuredRoundTrip = true;
-    }
-    metricPaintCountRef.current++;
-    if (
-      measuredRoundTrip ||
-      metricPaintCountRef.current === 1 ||
-      metricPaintCountRef.current % 30 === 0
-    ) {
-      setMetricVersion((value) => value + 1);
-    }
-  }, []);
-
-  const recordResizePaint = useCallback((milliseconds: number) => {
-    if (!diagnosticsEnabledRef.current) return;
-    const samples = metricsRef.current.resizePaints;
-    pushMetricSample(samples, milliseconds);
-    if (samples.length === 1 || samples.length % 30 === 0) setMetricVersion((value) => value + 1);
-  }, []);
-
-  const metricSummary = useMemo(() => {
-    void metricVersion;
-    const metrics = metricsRef.current;
-    return {
-      events: metrics.events,
-      protocolUpdates: metrics.protocolUpdates,
-      gaps: metrics.sequenceGaps,
-      inputPaintP95: percentile(metrics.inputPaints, 0.95),
-      resizePaintP95: percentile(metrics.resizePaints, 0.95),
-      framePaintP95: percentile(metrics.framePaints, 0.95),
-      coreP95: percentile(metrics.coreFrameBuilds, 0.95),
-      inputSamples: metrics.inputPaints.length,
-      resizeSamples: metrics.resizePaints.length,
-      frameSamples: metrics.framePaints.length,
-      elapsed: (performance.now() - metrics.startedAt) / 1000,
-    };
-  }, [metricVersion]);
 
   const navigateProject = async (nextProject: Project, nextSurface: ShellSurface, targetNodeId?: string) => {
     if (!startupReady || activatingProjectIdRef.current) return;
@@ -7639,7 +7541,7 @@ export function App() {
                     })}</div>}
                 </aside>}
               </div>
-              {(import.meta.env.DEV || smokeDiagnostics) && <footer className="wj-metrics-footer" aria-label="Terminal utilities" data-metrics-started-at={metricsRef.current.startedAt} data-protocol-updates={metricSummary.protocolUpdates} data-input-samples={metricSummary.inputSamples} data-resize-samples={metricSummary.resizeSamples} data-frame-samples={metricSummary.frameSamples} data-input-p95={metricSummary.inputPaintP95} data-resize-p95={metricSummary.resizePaintP95} data-frame-p95={metricSummary.framePaintP95}>
+              {(import.meta.env.DEV || smokeDiagnostics) && <footer className="wj-metrics-footer" aria-label="Terminal utilities" data-metrics-started-at={metricSummary.startedAt} data-protocol-updates={metricSummary.protocolUpdates} data-input-samples={metricSummary.inputSamples} data-resize-samples={metricSummary.resizeSamples} data-frame-samples={metricSummary.frameSamples} data-input-p95={metricSummary.inputPaintP95} data-resize-p95={metricSummary.resizePaintP95} data-frame-p95={metricSummary.framePaintP95}>
                 <details className="wj-diagnostics">
                   <summary>Diagnostics</summary>
                   <div>
@@ -7943,128 +7845,6 @@ export function App() {
     </Toast.Provider>
     </>
   );
-}
-
-type ProjectDocumentDiffLine = {
-  kind: "added" | "removed" | "context" | "hunk";
-  content: string;
-  oldLine?: number;
-  newLine?: number;
-};
-
-type ProjectDocumentDiffFile = {
-  name: string;
-  additions: number;
-  deletions: number;
-  lines: ProjectDocumentDiffLine[];
-};
-
-export function parseProjectDocumentDiff(diff: string): ProjectDocumentDiffFile[] {
-  const files: ProjectDocumentDiffFile[] = [];
-  let current: ProjectDocumentDiffFile | undefined;
-  let oldLine = 0;
-  let newLine = 0;
-  const finish = () => {
-    if (current) files.push(current);
-  };
-  for (const line of diff.replaceAll("\r\n", "\n").split("\n")) {
-    if (line.startsWith("--- a/")) {
-      finish();
-      current = { name: line.slice(6), additions: 0, deletions: 0, lines: [] };
-      oldLine = 0;
-      newLine = 0;
-      continue;
-    }
-    if (!current || line.startsWith("+++ b/")) continue;
-    if (line.startsWith("@@")) {
-      const range = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/);
-      oldLine = Number(range?.[1] ?? 1) - 1;
-      newLine = Number(range?.[2] ?? 1) - 1;
-      if (line !== "@@ full file @@") current.lines.push({ kind: "hunk", content: line });
-      continue;
-    }
-    if (line.startsWith("+")) {
-      newLine += 1;
-      current.additions += 1;
-      current.lines.push({ kind: "added", content: line.slice(1), newLine });
-    } else if (line.startsWith("-")) {
-      oldLine += 1;
-      current.deletions += 1;
-      current.lines.push({ kind: "removed", content: line.slice(1), oldLine });
-    } else if (line.startsWith(" ")) {
-      oldLine += 1;
-      newLine += 1;
-      current.lines.push({ kind: "context", content: line.slice(1), oldLine, newLine });
-    }
-  }
-  finish();
-  return files;
-}
-
-function ProjectDocumentReviewDialog({ pending, onApprove }: { pending: PendingDocumentWrite; onApprove: () => void }) {
-  const files = useMemo(() => parseProjectDocumentDiff(pending.preview.diff), [pending.preview.diff]);
-  const [selectedName, setSelectedName] = useState(files[0]?.name ?? "");
-  const [view, setView] = useState<"changes" | "preview">("changes");
-  const selected = files.find((file) => file.name === selectedName) ?? files[0];
-  const selectedWrite = pending.writes.find((write) => projectDocumentName(write.kind) === selected?.name);
-  const additions = files.reduce((total, file) => total + file.additions, 0);
-  const deletions = files.reduce((total, file) => total + file.deletions, 0);
-  const fileCount = files.length || pending.writes.length;
-
-  return <AlertDialogContent className="wj-dialog wj-document-review">
-    <AlertDialogHeader className="wj-document-review-header">
-      <AlertDialogTitle>{pending.title}</AlertDialogTitle>
-      <AlertDialogDescription>Inspect the proposed project documents. Nothing is written until you accept these changes.</AlertDialogDescription>
-    </AlertDialogHeader>
-    <div className="wj-document-review-summary">
-      <span>{fileCount} {fileCount === 1 ? "file" : "files"}</span>
-      <span className="wj-diff-additions">+{additions}</span>
-      <span className="wj-diff-deletions">-{deletions}</span>
-      <code title={pending.projectPath}>{pending.projectPath}</code>
-    </div>
-    <div className="wj-document-review-body">
-      <nav className="wj-document-review-files" aria-label="Changed files">
-        {files.map((file) => {
-          const write = pending.writes.find((candidate) => projectDocumentName(candidate.kind) === file.name);
-          return <button
-            key={file.name}
-            type="button"
-            data-active={file === selected || undefined}
-            aria-pressed={file === selected}
-            onClick={() => setSelectedName(file.name)}
-          >
-            <FileCode2 />
-            <span><strong>{file.name}</strong><small>{write?.expectedRevision === "missing" ? "New file" : "Modified"}</small></span>
-            <span className="wj-document-file-stats"><b>+{file.additions}</b>{file.deletions > 0 && <i>-{file.deletions}</i>}</span>
-          </button>;
-        })}
-      </nav>
-      <section className="wj-document-review-content" aria-label={selected ? `Review ${selected.name}` : "Document changes"}>
-        <header className="wj-document-review-toolbar">
-          <div><strong>{selected?.name ?? "Changes"}</strong><span>{selectedWrite?.expectedRevision === "missing" ? "New project document" : "Existing document"}</span></div>
-          <div className="wj-document-view-toggle" role="group" aria-label="Review view">
-            <button type="button" aria-pressed={view === "changes"} onClick={() => setView("changes")}>Changes</button>
-            <button type="button" aria-pressed={view === "preview"} disabled={!selectedWrite} onClick={() => setView("preview")}>Rendered</button>
-          </div>
-        </header>
-        {view === "changes" ? <div className="wj-document-diff" tabIndex={0}>
-          {selected?.lines.map((line, index) => <div className="wj-document-diff-line" data-kind={line.kind} key={index}>
-            <span aria-hidden="true">{line.oldLine}</span>
-            <span aria-hidden="true">{line.newLine}</span>
-            <code><b aria-hidden="true">{line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " "}</b>{line.content || " "}</code>
-          </div>)}
-          {!selected?.lines.length && <div className="wj-document-diff-empty">No textual changes.</div>}
-        </div> : <div className="wj-document-rendered agent-prose" tabIndex={0}>
-          <Markdown>{selectedWrite?.content ?? ""}</Markdown>
-        </div>}
-      </section>
-    </div>
-    <AlertDialogFooter className="wj-document-review-footer">
-      <span>Writes only the reviewed project-root documents.</span>
-      <AlertDialogCancel>Cancel</AlertDialogCancel>
-      <AlertDialogAction onClick={onApprove}>Accept &amp; write {fileCount === 1 ? "file" : `${fileCount} files`}</AlertDialogAction>
-    </AlertDialogFooter>
-  </AlertDialogContent>;
 }
 
 export function resolveDesktopOnboardingVersion(
@@ -8429,143 +8209,6 @@ export function dedupeActivity(items: ActivityEvent[]): ActivityEvent[] {
     .slice(0, 50);
 }
 
-export function applyCoordinationEvents(
-  current: OpsState,
-  response: CoordinationEvents,
-  agentAliases: Record<string, string> = {},
-): OpsState {
-  let cards = normalizeOpsAgentIdentities(current, agentAliases).cards;
-  for (const event of response.events) {
-    cards = cards.map((card) => {
-      if (card.id !== event.taskId) return card;
-      const callsign = canonicalOpsAgentId(event.callsign, agentAliases);
-      const contractProposal = ["completed", "done"].includes(event.status)
-        ? parseOpsTaskContractProposal(event.handoff ?? "")
-        : undefined;
-      const contractApplies = contractProposal?.taskId === card.id;
-      const contractHandoff = contractApplies ? withoutOpsTaskContractProposal(event.handoff ?? "") : event.handoff ?? "";
-      const parsedReport = parseOpsTaskReportHandoff(contractHandoff);
-      const visibleHandoff = parsedReport.evidence;
-      const maintenanceAgent = Boolean(card.taskLane?.cleanup?.requiresIntegration && (card.events ?? []).some((entry) =>
-        entry.id.startsWith("manual:maintenance:") && entry.targetId === callsign));
-      const agentStatuses = { ...card.agentStatuses, [callsign]: event.status };
-      const agentFiles = { ...card.agentFiles, [callsign]: event.expectedFiles };
-      let columnId = card.columnId;
-      const statuses = Object.values(agentStatuses);
-      if (["blocked", "needs_input", "failed", "disconnected", "review"].includes(event.status)) columnId = columnIdForRole(current, "review");
-      else if (event.status === "paused") columnId = columnIdForRole(current, "queued");
-      else if (event.status === "completed" && statuses.every((status) => status === "completed" || status === "done")) columnId = columnIdForRole(current, "review");
-      else if (event.status === "done" && statuses.every((status) => status === "done")) columnId = columnIdForRole(current, "review");
-      else if ((event.status === "running" || event.status === "in_progress") && !maintenanceAgent) columnId = columnIdForRole(current, "active");
-      const kind = coordinationEventKind({ ...event, callsign }, card);
-      const reported = ["completed", "done"].includes(event.status);
-      const report = reported ? {
-        status: "reported" as const,
-        summary: parsedReport.summary || (visibleHandoff || event.note || "Worker completed the task.").split(/\r?\n/)[0].slice(0, 500),
-        evidence: visibleHandoff || event.note || "Worker reported completion.",
-        checks: parsedReport.checks,
-        risks: parsedReport.risks,
-        reportedAt: event.timestamp,
-        agentId: callsign,
-      } : card.report;
-      const reconciliation = reported ? {
-        status: card.reviewPolicy === "human" ? "needs_human" as const : "queued" as const,
-        attempts: card.reconciliation?.attempts ?? 0,
-        message: card.reviewPolicy === "human" ? "This task explicitly requires human acceptance." : "Worker evidence is ready for automatic reconciliation.",
-        updatedAt: event.timestamp,
-      } : card.reconciliation;
-      return appendOpsTaskEvent({
-        ...card,
-        columnId,
-        agentStatuses,
-        agentFiles,
-        expectedFiles: [...new Set(Object.values(agentFiles).flat())],
-        lastNote: visibleHandoff || event.note || card.lastNote,
-        definitionOfDone: card.definitionOfDone?.trim() || (contractApplies ? contractProposal.definitionOfDone : ""),
-        constraints: card.constraints?.trim() || (contractApplies ? contractProposal.constraints : ""),
-        verificationCommand: card.verificationCommand?.trim() || (contractApplies ? contractProposal.verificationCommand : ""),
-        verificationRun: contractApplies ? undefined : card.verificationRun,
-        runProgress: parseOpsRunProgress(event.progress) ?? card.runProgress,
-        approvalAttempt: undefined,
-        report,
-        reconciliation,
-        taskLane: reported && card.taskLane?.cleanup?.requiresIntegration
-          ? { ...card.taskLane, cleanup: { ...card.taskLane.cleanup, retryAt: undefined } }
-          : card.taskLane,
-        startedAt: card.startedAt || (["running", "in_progress"].includes(event.status) ? event.timestamp : undefined),
-        completedAt: columnId === columnIdForRole(current, "done")
-          ? event.timestamp
-          : ["running", "in_progress"].includes(event.status) ? undefined : card.completedAt,
-        pausedAt: event.status === "paused" ? event.timestamp : ["running", "in_progress"].includes(event.status) ? undefined : card.pausedAt,
-        paused: event.status === "paused" ? true : ["running", "in_progress"].includes(event.status) ? false : card.paused,
-      }, {
-        id: event.id,
-        kind,
-        timestamp: event.timestamp,
-        message: visibleHandoff || event.note || coordinationStatusLabel(event.status),
-        callsign,
-        files: event.expectedFiles,
-        status: event.status,
-        runId: event.runId ?? event.progress?.runId,
-      });
-    });
-  }
-  return { ...current, cards, eventCursors: response.cursors };
-}
-
-function opsAgentIdentityKey(value: string): string {
-  return value.trim().toLocaleLowerCase();
-}
-
-function canonicalOpsAgentId(value: string, aliases: Record<string, string>): string {
-  return aliases[opsAgentIdentityKey(value)] ?? value;
-}
-
-export function opsAgentAliases(nodes: Array<Pick<CanvasNode, "id" | "title">>): Record<string, string> {
-  const titles = new Map<string, string[]>();
-  const aliases: Record<string, string> = {};
-  for (const node of nodes) {
-    aliases[opsAgentIdentityKey(node.id)] = node.id;
-    const key = opsAgentIdentityKey(node.title);
-    titles.set(key, [...(titles.get(key) ?? []), node.id]);
-  }
-  for (const [title, ids] of titles) {
-    if (ids.length === 1) aliases[title] = ids[0];
-  }
-  return aliases;
-}
-
-export function normalizeOpsAgentIdentities(current: OpsState, aliases: Record<string, string>): OpsState {
-  if (!Object.keys(aliases).length) return current;
-  return {
-    ...current,
-    cards: current.cards.map((card) => {
-      const agentStatuses: Record<string, string> = {};
-      for (const [id, status] of Object.entries(card.agentStatuses)) {
-        agentStatuses[canonicalOpsAgentId(id, aliases)] = status;
-      }
-      const agentFiles: Record<string, string[]> = {};
-      for (const [id, files] of Object.entries(card.agentFiles ?? {})) {
-        const canonicalId = canonicalOpsAgentId(id, aliases);
-        agentFiles[canonicalId] = [...new Set([...(agentFiles[canonicalId] ?? []), ...files])];
-      }
-      return {
-        ...card,
-        assigneeIds: [...new Set(card.assigneeIds.map((id) => canonicalOpsAgentId(id, aliases)))],
-        reviewerId: card.reviewerId ? canonicalOpsAgentId(card.reviewerId, aliases) : undefined,
-        agentStatuses,
-        agentFiles,
-        expectedFiles: [...new Set([...card.expectedFiles, ...Object.values(agentFiles).flat()])],
-        events: card.events?.map((event) => ({
-          ...event,
-          callsign: event.callsign ? canonicalOpsAgentId(event.callsign, aliases) : undefined,
-          targetId: event.targetId ? canonicalOpsAgentId(event.targetId, aliases) : undefined,
-        })),
-      };
-    }),
-  };
-}
-
 export function terminalFrameRuntimeStatus(runtime: Pick<PaneRuntime, "structured" | "status">): string {
   return runtime.structured ? runtime.status : "running";
 }
@@ -8576,194 +8219,6 @@ export function supportsAttachedTerminal(runtime: Pick<PaneRuntime, "structured"
 
 export function shouldReloadStickerLens(surface: ShellSurface, hasProject: boolean, reloadPending: boolean): boolean {
   return reloadPending && hasProject && (surface === "terminal" || surface === "ops");
-}
-
-function coordinationEventKind(event: CoordinationEvents["events"][number], card: OpsCard): OpsTaskEvent["kind"] {
-  if (event.handoff) return "handoff";
-  if (["blocked", "needs_input", "failed", "disconnected"].includes(event.status)) return "blocker";
-  if (event.status === "review") return "review";
-  if (event.status === "completed" || event.status === "done") return "completion";
-  if (event.status === "paused") return "pause";
-  if (["running", "in_progress"].includes(event.status) && !card.agentStatuses[event.callsign]) return "assignment";
-  return "update";
-}
-
-function coordinationStatusLabel(status: string): string {
-  return resolveRunState(status).label;
-}
-
-function appendOpsTaskEvent(card: OpsCard, event: OpsTaskEvent): OpsCard {
-  const events = card.events ?? [];
-  if (events.some((candidate) => candidate.id === event.id)) return card;
-  return { ...card, events: [...events, event].slice(-80) };
-}
-
-export function applyOpsPauseRequest(
-  current: OpsState,
-  cardId: string,
-  agentId?: string,
-  timestamp = new Date().toISOString(),
-): OpsState {
-  return {
-    ...current,
-    cards: current.cards.map((card) => card.id === cardId
-      ? appendOpsTaskEvent({
-          ...card,
-          columnId: card.assigneeIds.length ? card.columnId : columnIdForRole(current, "queued"),
-          lastNote: card.assigneeIds.length
-            ? "Pause requested; waiting for the agent to report paused."
-            : "Returned to Ready because no agent was assigned.",
-        }, {
-          id: `manual:pause-request:${timestamp}:${agentId ?? ""}`,
-          kind: "update",
-          timestamp,
-          targetId: agentId,
-          message: card.assigneeIds.length ? "Pause requested" : "Returned to Ready; no agent was assigned",
-        })
-      : card),
-  };
-}
-
-export function applyOpsOrchestration(
-  current: OpsState,
-  cardId: string,
-  action: OpsOrchestrationAction,
-  agentId?: string,
-  agentLabel?: string,
-  timestamp = new Date().toISOString(),
-): OpsState {
-  return {
-    ...current,
-    cards: current.cards.map((card) => {
-      if (card.id !== cardId) return card;
-      if (action === "complete" && !opsCanCompleteWithOverride(card)) return card;
-      const target = agentLabel || agentId;
-      const baseEvent = {
-        id: `manual:${action}:${timestamp}:${agentId ?? ""}`,
-        timestamp,
-        targetId: agentId,
-      };
-      if (action === "assign" || action === "transfer" || action === "resume") {
-        const sourceId = card.assigneeIds[0];
-        const source = sourceId ? card.assignee || sourceId : undefined;
-        const message = action === "resume"
-          ? "Work resumed"
-          : action === "transfer"
-          ? `${source || "Previous owner"} handed off to ${target || "a new owner"}`
-          : target ? `Task assigned to ${target}` : "Task assigned";
-        return appendOpsTaskEvent({
-          ...card,
-          columnId: columnIdForRole(current, "active"),
-          assigneeIds: agentId ? [agentId] : card.assigneeIds,
-          assignee: target || card.assignee,
-          agentStatuses: agentId ? { [agentId]: "assigned" } : card.agentStatuses,
-          startedAt: card.startedAt || timestamp,
-          completedAt: undefined,
-          pausedAt: undefined,
-          paused: false,
-          reviewerId: undefined,
-          verificationRun: undefined,
-          approvalAttempt: undefined,
-          report: undefined,
-          reconciliation: undefined,
-          retryAt: undefined,
-          steeringDirective: card.steeringDirective?.kind === "file_conflict" ? undefined : card.steeringDirective,
-        }, { ...baseEvent, kind: action === "transfer" ? "handoff" : action === "resume" ? "update" : "assignment", message, callsign: action === "transfer" ? sourceId : undefined });
-      }
-      if (action === "review") {
-        return appendOpsTaskEvent({
-          ...card,
-          columnId: columnIdForRole(current, "review"),
-          reviewerId: agentId,
-          pausedAt: undefined,
-          paused: false,
-          approvalAttempt: undefined,
-        }, { ...baseEvent, kind: "update", message: target ? `Review requested from ${target}` : "Review requested", callsign: card.assigneeIds[0] });
-      }
-      if (action === "pause") {
-        return appendOpsTaskEvent({
-          ...card,
-          columnId: columnIdForRole(current, "queued"),
-          agentStatuses: Object.fromEntries(Object.keys(card.agentStatuses).map((id) => [id, "paused"])),
-          pausedAt: timestamp,
-          paused: true,
-          approvalAttempt: undefined,
-        }, { ...baseEvent, kind: "pause", message: "Work paused" });
-      }
-      if (action === "release") {
-        return appendOpsTaskEvent({
-          ...card,
-          columnId: columnIdForRole(current, "queued"),
-          assignee: "Unassigned",
-          assigneeIds: [],
-          reviewerId: undefined,
-          agentStatuses: {},
-          agentFiles: undefined,
-          startedAt: undefined,
-          completedAt: undefined,
-          pausedAt: undefined,
-          paused: false,
-          verificationRun: undefined,
-          approvalAttempt: undefined,
-          runProgress: undefined,
-          steeringDirective: undefined,
-        }, { ...baseEvent, kind: "update", message: "Returned to Ready; previous ownership released" });
-      }
-      return appendOpsTaskEvent({
-        ...card,
-        columnId: columnIdForRole(current, "done"),
-        agentStatuses: Object.fromEntries(Object.keys(card.agentStatuses).map((id) => [id, "done"])),
-        completedAt: timestamp,
-        pausedAt: undefined,
-        paused: false,
-        approvalAttempt: undefined,
-      }, { ...baseEvent, kind: "completion", message: action === "approve" ? "Reconciled and integrated" : "Completed with human override" });
-    }),
-  };
-}
-
-export function rollbackOptimisticOpsAgentStart(
-  current: OpsState,
-  snapshot: OpsCard,
-  nodeId: string,
-  eventId: string,
-  role: OpsAgentRole,
-  preserveTaskState = false,
-): OpsState {
-  return {
-    ...current,
-    cards: current.cards.map((card) => {
-      if (card.id !== snapshot.id) return card;
-      const events = card.events ?? [];
-      const optimisticEventIndex = events.findIndex((event) => event.id === eventId);
-      if (optimisticEventIndex < 0) return card;
-      const superseded = events
-        .slice(optimisticEventIndex + 1)
-        .some((event) => !event.id.startsWith("manual:task-lane:"));
-      if (superseded) return card;
-      const stillOwnedByOptimisticAgent = preserveTaskState
-        ? card.taskLane?.cleanup?.agentId === nodeId
-        : role === "reviewer"
-        ? card.reviewerId === nodeId
-        : card.assigneeIds.length === 1 && card.assigneeIds[0] === nodeId;
-      if (!stillOwnedByOptimisticAgent) return card;
-      return {
-        ...card,
-        columnId: snapshot.columnId,
-        assignee: snapshot.assignee,
-        assigneeIds: snapshot.assigneeIds,
-        agentStatuses: snapshot.agentStatuses,
-        startedAt: snapshot.startedAt,
-        completedAt: snapshot.completedAt,
-        pausedAt: snapshot.pausedAt,
-        paused: snapshot.paused,
-        reviewerId: snapshot.reviewerId,
-        verificationRun: snapshot.verificationRun,
-        approvalAttempt: snapshot.approvalAttempt,
-        events: events.filter((event) => event.id !== eventId),
-      };
-    }),
-  };
 }
 
 function neighborPane(
@@ -8809,39 +8264,6 @@ async function probeAdapters(adapters: Adapter[], profiles: AgentProfile[], agen
   }));
 }
 
-export function parseOpsTaskReportHandoff(value: string): { summary: string; checks: string[]; risks: string[]; evidence: string } {
-  const marker = "wheeljack.report ";
-  let summary = "";
-  let checks: string[] = [];
-  let risks: string[] = [];
-  const evidenceLines: string[] = [];
-  for (const line of value.split(/\r?\n/)) {
-    if (!line.trimStart().startsWith(marker)) {
-      evidenceLines.push(line);
-      continue;
-    }
-    try {
-      const payload = JSON.parse(line.trimStart().slice(marker.length)) as Record<string, unknown>;
-      summary = typeof payload.summary === "string" ? payload.summary.trim().slice(0, 500) : "";
-      checks = Array.isArray(payload.checks)
-        ? payload.checks.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim().slice(0, 500)).slice(0, 20)
-        : [];
-      risks = Array.isArray(payload.risks)
-        ? payload.risks.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim().slice(0, 500)).slice(0, 20)
-        : [];
-    } catch {
-      evidenceLines.push(line);
-    }
-  }
-  return { summary, checks, risks, evidence: evidenceLines.join("\n").trim() };
-}
-
-function percentile(values: number[], amount: number): number | undefined {
-  if (!values.length) return undefined;
-  const ordered = [...values].sort((left, right) => left - right);
-  return ordered[Math.min(ordered.length - 1, Math.floor(ordered.length * amount))];
-}
-
 function formatMs(value: number | undefined): ReactNode {
   return value === undefined ? "—" : `${value.toFixed(1)}ms`;
 }
@@ -8877,10 +8299,6 @@ function projectSpecificationDocumentWrites(
   force = false,
 ): ProjectDocumentWrite[] {
   return projectDocumentWrites(state, documents, force).filter((write) => write.kind !== "kanban");
-}
-
-function projectDocumentName(kind: ProjectDocumentKind): string {
-  return `${kind.toUpperCase()}.md`;
 }
 
 function projectDocumentTemplate(kind: "prd" | "tdd", name: string): string {
