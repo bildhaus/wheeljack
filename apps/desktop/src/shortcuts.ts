@@ -31,6 +31,8 @@ export const shortcutDefinitions = [
   { id: "pane.equalize", label: "Smart arrange panes", group: "Panes", defaultBinding: "CommandOrControl+Shift+E" },
   { id: "pane.close", label: "Close pane", group: "Panes", defaultBinding: "CommandOrControl+Shift+W" },
   { id: "pane.save", label: "Save note", group: "Panes", defaultBinding: "CommandOrControl+S" },
+  // Plain Ctrl+F belongs to the shell (readline forward-char), so find needs Shift.
+  { id: "terminal.find", label: "Find in terminal", group: "Panes", defaultBinding: "CommandOrControl+Shift+F" },
   { id: "agent.focusComposer", label: "Focus agent composer", group: "Agents", defaultBinding: "CommandOrControl+Shift+L" },
   { id: "agent.send", label: "Send agent prompt", group: "Agents", defaultBinding: "Enter" },
   { id: "agent.stop", label: "Stop agent turn", group: "Agents", defaultBinding: "CommandOrControl+Escape" },

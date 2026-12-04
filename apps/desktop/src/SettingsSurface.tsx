@@ -112,6 +112,8 @@ export function SettingsSurface({
   onAdapter,
   onAgentProfile,
   onAgentAutonomyPolicy,
+  autonomyReviewPending = false,
+  onAgentAutonomyReview,
   onRefreshAgentControlAudit,
   onRescan,
   onVerify,
@@ -150,6 +152,8 @@ export function SettingsSurface({
   onAdapter: (id: string) => void;
   onAgentProfile: (adapterId: string, patch: Partial<AgentProfile>) => void;
   onAgentAutonomyPolicy: (patch: Partial<AgentAutonomyPolicy>) => void;
+  autonomyReviewPending?: boolean;
+  onAgentAutonomyReview?: (choice: "ask" | "keep") => void;
   onRefreshAgentControlAudit: () => void;
   onRescan: () => void;
   onVerify: () => void;
@@ -498,6 +502,11 @@ export function SettingsSurface({
                 <div className="mt-3 space-y-2">{codingAdapters.map((adapter) => <div className="wj-adapter-row" key={adapter.id}><ProviderMark adapterId={adapter.id} /><div><strong>{adapter.displayName}</strong><small>{adapter.probe?.message ?? adapter.setupHint}</small></div><Badge variant={adapterReadinessLabel(adapter, adapterArgsById[adapter.id] ?? []) === "Ready" ? "secondary" : "outline"}>{adapterReadinessLabel(adapter, adapterArgsById[adapter.id] ?? [])}</Badge></div>)}</div>
               </SettingsCard>
               <SettingsCard wide title="Agent autonomy" description="Let agents coordinate, message peers, start bounded child agents, hand off work, and request review." action={<div className="flex items-center gap-3"><span className="text-xs text-muted-foreground">{agentAutonomyPolicy.enabled ? "Enabled" : "Disabled"}</span><Switch aria-label="Agent autonomy" checked={agentAutonomyPolicy.enabled} onCheckedChange={(enabled) => onAgentAutonomyPolicy({ enabled })} /></div>}>
+                {autonomyReviewPending && <div className="mb-4 flex flex-wrap items-center gap-3 rounded-md border border-border bg-muted/40 p-3" role="status" aria-label="Agent autonomy review">
+                  <p className="min-w-0 flex-1 text-sm text-muted-foreground">These permissions were carried over from an earlier version, which allowed every action automatically. Confirm them or switch to asking first.</p>
+                  <Button type="button" size="sm" variant="outline" onClick={() => onAgentAutonomyReview?.("keep")}>Keep allowing</Button>
+                  <Button type="button" size="sm" onClick={() => onAgentAutonomyReview?.("ask")}>Ask every time</Button>
+                </div>}
                 <div className="wj-setting-grid">
                   {([
                     ["Discover agents", "listAgents"],

@@ -128,23 +128,67 @@ export function pasteData(text: string, bracketed: boolean): string {
 }
 
 export function color(value: string, background: boolean, dim = false): string | null {
-  if (value.includes("Background")) return background ? null : themeColor("--terminal", "#111318");
-  if (value.includes("Foreground")) return dim ? themeColor("--muted-foreground", "#858b98") : themeColor("--terminal-foreground", "#d9dce4");
+  return resolveColor(value, background, dim, themeColor);
+}
+
+function resolveColor(
+  value: string,
+  background: boolean,
+  dim: boolean,
+  theme: (name: string, fallback: string) => string,
+): string | null {
+  if (value.includes("Background")) return background ? null : theme("--terminal", "#111318");
+  if (value.includes("Foreground")) return dim ? theme("--muted-foreground", "#858b98") : theme("--terminal-foreground", "#d9dce4");
   const rgb = value.match(/r:\s*(\d+).*g:\s*(\d+).*b:\s*(\d+)/i);
   if (rgb) return `rgb(${rgb[1]} ${rgb[2]} ${rgb[3]})`;
   const indexed = value.match(/Indexed\((\d+)\)/);
-  if (indexed) return indexedColor(Number(indexed[1]));
+  if (indexed) return indexedColor(Number(indexed[1]), theme);
   const names = ["Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White"];
   const index = names.findIndex((candidate) => value.includes(candidate));
-  return index >= 0 ? indexedColor(index) : background ? null : themeColor("--terminal-foreground", "#d9dce4");
+  return index >= 0 ? indexedColor(index, theme) : background ? null : theme("--terminal-foreground", "#d9dce4");
 }
 
-function indexedColor(index: number): string {
+export interface TerminalPalette {
+  color(value: string, background: boolean, dim?: boolean): string | null;
+  theme(name: string, fallback: string): string;
+}
+
+/**
+ * Resolves terminal colours with memoised theme lookups. `color()` reads a computed
+ * style per call, which is fine for one cell and far too slow for every run of every
+ * painted row. A palette is valid for one theme; build a new one when the theme changes.
+ */
+export function createTerminalPalette(): TerminalPalette {
+  const themed = new Map<string, string>();
+  const resolved = new Map<string, string | null>();
+  const theme = (name: string, fallback: string) => {
+    let value = themed.get(name);
+    if (value === undefined) {
+      value = themeColor(name, "");
+      themed.set(name, value);
+    }
+    return value || fallback;
+  };
+  return {
+    theme,
+    color(value, background, dim = false) {
+      const key = `${background ? "b" : "f"}${dim ? "d" : ""}:${value}`;
+      let result = resolved.get(key);
+      if (result === undefined) {
+        result = resolveColor(value, background, dim, theme);
+        resolved.set(key, result);
+      }
+      return result;
+    },
+  };
+}
+
+function indexedColor(index: number, theme: (name: string, fallback: string) => string = themeColor): string {
   const ansi = [
     "#111318", "#ff6b6b", "#78dba9", "#f5ce72", "#78a9ff", "#d792ff", "#69d8e7", "#d9dce4",
     "#666c7a", "#ff8585", "#95e6bd", "#ffe29c", "#9abfff", "#e5b0ff", "#8ce7f2", "#ffffff",
   ];
-  if (index < 16) return themeColor(`--terminal-ansi-${index}`, ansi[index]);
+  if (index < 16) return theme(`--terminal-ansi-${index}`, ansi[index]);
   if (index <= 231) {
     const n = index - 16;
     const channel = (value: number) => (value === 0 ? 0 : 55 + value * 40);
@@ -203,11 +247,70 @@ export function textCellWidth(text: string): number {
   ) ? 2 : 1;
 }
 
-function graphemes(text: string): string[] {
-  if (typeof Intl.Segmenter === "function") {
-    return [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)].map((part) => part.segment);
+const graphemeSegmenter = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+  : undefined;
+
+export function graphemes(text: string): string[] {
+  if (graphemeSegmenter) {
+    return [...graphemeSegmenter.segment(text)].map((part) => part.segment);
   }
   return Array.from(text);
+}
+
+/** Inclusive cell range on one screen row. */
+export interface CellRange {
+  start: Cell;
+  end: Cell;
+}
+
+const wordCharacter = /[\p{L}\p{N}_\-./~:@%+=?&#]/u;
+
+/** The word under `cell`, for double-click selection. Falls back to the single cell. */
+export function wordRangeAt(buffer: TerminalBuffer, cell: Cell): CellRange {
+  const cells = rowCells(buffer.rows.get(cell.row), buffer.frame.cols);
+  const col = Math.max(0, Math.min(cells.length - 1, cell.col));
+  const isWord = (index: number) => {
+    // A wide character owns two cells; the spacer inherits its lead cell.
+    const value = cells[index] === "" && index > 0 ? cells[index - 1] : cells[index];
+    return Boolean(value) && wordCharacter.test(value);
+  };
+  if (!isWord(col)) return { start: { row: cell.row, col }, end: { row: cell.row, col } };
+  let start = col;
+  let end = col;
+  while (start > 0 && isWord(start - 1)) start--;
+  while (end < cells.length - 1 && isWord(end + 1)) end++;
+  return { start: { row: cell.row, col: start }, end: { row: cell.row, col: end } };
+}
+
+/** The whole screen row under `cell`, for triple-click selection. */
+export function lineRangeAt(buffer: TerminalBuffer, cell: Cell): CellRange {
+  return {
+    start: { row: cell.row, col: 0 },
+    end: { row: cell.row, col: Math.max(0, buffer.frame.cols - 1) },
+  };
+}
+
+const urlPattern = /https?:\/\/[^\s<>"'`\u2500-\u257f]+/g;
+
+/** The http(s) URL covering `cell` on its screen row, if any. */
+export function urlAt(buffer: TerminalBuffer, cell: Cell): string | undefined {
+  const cells = rowCells(buffer.rows.get(cell.row), buffer.frame.cols);
+  let text = "";
+  const columnAt: number[] = [];
+  cells.forEach((value, column) => {
+    for (let index = 0; index < value.length; index++) columnAt.push(column);
+    text += value;
+  });
+  for (const match of text.matchAll(urlPattern)) {
+    // Sentence punctuation directly after a URL is almost never part of it.
+    const url = match[0].replace(/[.,;:!?)\]}>]+$/, "");
+    if (!url) continue;
+    const first = columnAt[match.index];
+    const last = columnAt[match.index + url.length - 1];
+    if (first !== undefined && last !== undefined && cell.col >= first && cell.col <= last) return url;
+  }
+  return undefined;
 }
 
 function compareCell(left: Cell, right: Cell): number {

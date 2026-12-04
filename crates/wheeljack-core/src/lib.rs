@@ -152,13 +152,16 @@ use startup_recovery::{begin_startup_run, StartupRecoveryState, StartupRunGuard}
 use terminal_nodes::*;
 use terminal_runtime::*;
 #[cfg(test)]
+use updater::parse_codesign_team_identifier;
+use updater::{
+    build_signer, current_updater_platform, download_update_file, downloaded_update_path,
+    enclosing_app_bundle, enforce_update_publisher, get_json, get_text, no_update_status,
+    update_file_name, update_status_for_release, validate_update_archive_name,
+    verify_update_signature, BuildSigner,
+};
+#[cfg(test)]
 use updater::{
     compare_versions, parse_sha256_sidecar, sha256_hex, validate_download_url, verify_sha256,
-};
-use updater::{
-    current_updater_platform, download_update_file, downloaded_update_path, get_json, get_text,
-    no_update_status, update_file_name, update_status_for_release, validate_update_archive_name,
-    verify_update_signature,
 };
 use usage::{
     clear_usage_data, ingest_agent_usage_line, query_usage_dashboard,
@@ -187,6 +190,17 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub trait EventSink: Send + Sync {
     fn emit(&self, event: &str, payload: &Value);
+
+    /// Emits a payload that is already serialized JSON.
+    ///
+    /// High-frequency streams such as `terminal:frame` serialize once and hand the
+    /// text to the transport, instead of building a `Value` tree that the transport
+    /// serializes again. Sinks that need structured access keep this default.
+    fn emit_json(&self, event: &str, payload_json: &str) {
+        if let Ok(payload) = serde_json::from_str::<Value>(payload_json) {
+            self.emit(event, &payload);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -232,23 +246,35 @@ impl EventGate {
     }
 }
 
+impl EventGate {
+    /// Registers an in-flight emission, or returns `None` once the gate is closed.
+    fn enter(&self) -> Option<EventEmissionGuard<'_>> {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.enabled.load(Ordering::SeqCst) {
+            return None;
+        }
+        *in_flight += 1;
+        Some(EventEmissionGuard { gate: self })
+    }
+}
+
 impl EventSink for EventGate {
     fn emit(&self, event: &str, payload: &Value) {
-        if !self.enabled.load(Ordering::SeqCst) {
-            return;
+        if let Some(_guard) = self.enter() {
+            self.inner.emit(event, payload);
         }
-        {
-            let mut in_flight = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if !self.enabled.load(Ordering::SeqCst) {
-                return;
-            }
-            *in_flight += 1;
+    }
+
+    fn emit_json(&self, event: &str, payload_json: &str) {
+        if let Some(_guard) = self.enter() {
+            self.inner.emit_json(event, payload_json);
         }
-        let _guard = EventEmissionGuard { gate: self };
-        self.inner.emit(event, payload);
     }
 }
 
@@ -474,6 +500,16 @@ impl EventSink for NotificationEventSink {
         };
         if self.notifications_enabled() && !self.rate_limited(&notification) {
             self.inner.emit("notification:show", &notification);
+        }
+    }
+
+    fn emit_json(&self, event: &str, payload_json: &str) {
+        // Pre-serialized payloads are stream data. Anything that can raise a
+        // notification needs the structured path so its fields can be read.
+        if matches!(event, "terminal:frame") {
+            self.inner.emit_json(event, payload_json);
+        } else if let Ok(payload) = serde_json::from_str::<Value>(payload_json) {
+            self.emit(event, &payload);
         }
     }
 }
@@ -1341,6 +1377,7 @@ impl Core {
             "terminal_viewport" => self
                 .terminal_viewport(payload)
                 .map_err(CommandError::failed),
+            "terminal_search" => self.terminal_search(payload).map_err(CommandError::failed),
             "pty_kill" => self.pty_kill(payload).map_err(CommandError::failed),
             "session_list" => self.session_list(payload).map_err(CommandError::failed),
             "session_statuses" => self.session_statuses(payload).map_err(CommandError::failed),
@@ -5022,6 +5059,9 @@ impl Core {
         for arg in &args {
             builder.arg(arg);
         }
+        for (key, value) in terminal_identity_env(&self.version) {
+            builder.env(key, value);
+        }
         for (key, value) in &command_env {
             builder.env(key, value);
         }
@@ -5194,6 +5234,25 @@ impl Core {
         let response = serde_json::to_value(&frame)?;
         emit_terminal_frame(&*self.events, frame);
         Ok(response)
+    }
+
+    fn terminal_search(&self, payload: Value) -> Result<Value> {
+        let session_id = required_str(&payload, "sessionId")?;
+        let query = payload
+            .get("query")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("terminal_search payload.query is required"))?;
+        let case_sensitive = payload
+            .get("caseSensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let terminal = self
+            .lock_pty_sessions()?
+            .get(session_id)
+            .map(|session| session.terminal.clone())
+            .ok_or_else(|| anyhow!("unknown session: {session_id}"))?;
+        let result = lock_terminal_model(&terminal).search(query, case_sensitive);
+        Ok(serde_json::to_value(result)?)
     }
 
     fn pty_kill(&self, payload: Value) -> Result<Value> {
@@ -5816,7 +5875,17 @@ impl Core {
         let signature_status = if self.skip_update_signature_verify() {
             "skipped".to_string()
         } else {
-            match verify_update_signature(&update_path) {
+            let verified = verify_update_signature(&update_path).and_then(|status| {
+                if let Some(installed) = self.installed_build_path() {
+                    let update_signer = BuildSigner {
+                        team: build_signer(&update_path).team,
+                        status: status.clone(),
+                    };
+                    enforce_update_publisher(&build_signer(&installed), &update_signer)?;
+                }
+                Ok(status)
+            });
+            match verified {
                 Ok(status) => status,
                 Err(error) => {
                     if update_path.is_dir() {
@@ -5843,6 +5912,16 @@ impl Core {
             signature_status,
             message: format!("Downloaded {}.", update.asset_name),
         })
+    }
+
+    /// The installed build whose publisher an update must match: the `.app` bundle
+    /// on macOS, the executable elsewhere.
+    fn installed_build_path(&self) -> Option<PathBuf> {
+        if let Some(bundle) = self.paths.current_app_bundle_path.clone() {
+            return Some(bundle);
+        }
+        let executable = self.paths.current_executable_path.clone()?;
+        Some(enclosing_app_bundle(&executable).unwrap_or(executable))
     }
 
     fn skip_update_signature_verify(&self) -> bool {

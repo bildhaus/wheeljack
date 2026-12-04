@@ -27,7 +27,6 @@ import { Textarea } from "./components/ui/textarea";
 import { applyDownloadedUpdate, callCore, closeAfterFlush, completeUiSmoke, completeUpdateHealth, connectCore, legacyWindowsUiPreferences, uiSmokeAutoClose, uiSmokeEnabled, uiSmokeUpdateMode } from "./core";
 import { adapterReadinessLabel, canVerifyAdapter, isAdapterReady } from "./adapterReadiness";
 import { reserveAgentCallsign, resolveAgentLabel } from "./agentIdentity";
-import { safeAgentToken } from "./agentModels";
 import {
   nodeDataWithAgentComposition,
   type AgentCompositionState,
@@ -68,6 +67,8 @@ export {
   supportsAgentTurnCancel,
 } from "./agentRuntime";
 import { currentRuntimes, setRuntimes, useRuntimes } from "./state/runtimesStore";
+import { sendPaneCommand } from "./state/paneCommands";
+import { clearTerminalFrames, publishTerminalFrame } from "./state/terminalFrames";
 import {
   canvasRef,
   canvasesRef,
@@ -139,7 +140,6 @@ import {
   botStandingPrompt,
   matchingSavedBot,
   specialistSnapshot,
-  specialistSuggestion,
 } from "./bots";
 import type { SpecialistDialogAction, SpecialistDialogRequest, SpecialistReadiness } from "./SpecialistProposalDialog";
 import { RunStateBadge } from "./RunStateBadge";
@@ -149,7 +149,7 @@ import { ProviderMark } from "./ProviderMark";
 import { DotMatrixLoader } from "./DotMatrixLoader";
 import { createDiagnosticsReport } from "./diagnostics";
 import type { UsageSessionRow } from "./usage";
-import { opsActiveFileConflicts, opsAutomaticFileConflictInstructions, opsCanCompleteWithOverride, opsCardParticipantIds, opsCurrentCardForAgent, opsDecompositionHasCycle, opsDispatchableDecompositionKeys, opsFileConflictDirectiveIsCurrent, opsResolveFileConflict, opsStatusAttentionReason, opsVerificationApproval, opsVerificationContractIssues } from "./opsPresence";
+import { opsActiveFileConflicts, opsAutomaticFileConflictInstructions, opsCanCompleteWithOverride, opsCardParticipantIds, opsCurrentCardForAgent, opsDispatchableDecompositionKeys, opsFileConflictDirectiveIsCurrent, opsResolveFileConflict, opsStatusAttentionReason, opsVerificationApproval, opsVerificationContractIssues } from "./opsPresence";
 import { addDocumentStarterTasks } from "./opsStarterTasks";
 import { taskWorktreeCleanupPrompt } from "./taskWorktrees";
 import { createStickerLensScene, StickerLensBackground, type StickerLensScene } from "./StickerLensBackground";
@@ -186,8 +186,7 @@ import {
   type PanePlacement,
 } from "./splitTree";
 import { Activity, Bell, Briefcase, CheckIcon, ChevronRight, ChevronsLeft, ChevronsRight, Columns2, FileCode2, Folder, GitBranch, History, Home, LayoutDashboard, MonitorCog, MoreHorizontal, Plus, RefreshCw, Square, Terminal, Trash2, X } from "./SargamIcon";
-import { builtInThemes, themeCss, validateTheme } from "./theme";
-import { agentEffortOptions } from "./types";
+import { themeCss } from "./theme";
 import { useUpdater, type UpdateDownload, type UpdateProgress } from "./updater";
 import { UpdateReleaseNotesSheet } from "./UpdaterPresentation";
 import {
@@ -213,7 +212,6 @@ import type {
   AgentMessage,
   AgentParseResult,
   AgentProfile,
-  AgentSpecialistSuggestion,
   Canvas,
   CanvasNode,
   BotProfile,
@@ -261,6 +259,49 @@ import type {
   UtilityPanelTab,
 } from "./types";
 
+import {
+  AGENT_AUTONOMY_MUTATING_ACTIONS,
+  agentAutonomyNeedsReview,
+  agentAutonomyPolicyFromSettings,
+  agentLaunchArgs,
+  agentLaunchConfig,
+  agentProfilesFromSettings,
+  agentProjectAccessConfig,
+  agentReadinessArgs,
+  defaultAgentAutonomyPolicy,
+  defaultAgentProfiles,
+  normalizeAgentAutonomyPolicy,
+  staleAdapterAfterProfileChange,
+  supportsAskIntent,
+  validAgentProfilePatch,
+} from "./agentSettings";
+import {
+  agentTaskCardsFromProposal,
+  opsDecompositionTaskId,
+  opsDecompositionTaskPrompt,
+  parseAgentControlRequests,
+  parseAgentTaskCardProposals,
+  parseOpsDecompositionProposal,
+  parseOpsTaskContractProposal,
+  parseProjectDocumentProposals,
+  withoutOpsTaskContractProposal,
+  type AgentProjectDocumentProposal,
+  type AgentTaskCardProposal,
+} from "./agentProposals";
+import {
+  normalizeLegacyWindowsPreferences,
+  normalizeUiScale,
+  preferencesFromSettings,
+  resolvedTheme,
+  utilityPanelSelection,
+} from "./uiPreferences";
+import { message, numberValue, stringValue } from "./values";
+
+// These helpers lived in this file; tests and surfaces still import them from here.
+export * from "./agentProposals";
+export * from "./agentSettings";
+export * from "./uiPreferences";
+
 interface GateMetrics {
   events: number;
   protocolUpdates: number;
@@ -299,36 +340,12 @@ interface AgentDocumentRequest {
   timeout: number;
 }
 
-export interface AgentTaskCardDraft {
-  key: string;
-  title: string;
-  detail: string;
-  priority: "low" | "normal" | "high";
-  definitionOfDone: string;
-  constraints: string;
-  verificationCommand: string;
-  reviewPolicy: "human" | "agent" | "either";
-  dependencyKeys: string[];
-  existingDependencyIds: string[];
-  workerSpecialist?: AgentSpecialistSuggestion;
-  reviewerSpecialist?: AgentSpecialistSuggestion;
-}
-
-export interface AgentTaskCardProposal {
-  requestId: string;
-  cards: AgentTaskCardDraft[];
-}
-
 interface AgentTaskCardRequest {
   requestId: string;
   timeout: number;
   resolve: (count: number) => void;
   reject: (cause: Error) => void;
 }
-
-type AgentProjectDocumentProposal =
-  | { requestId: string; kind: ProjectDocumentKind; content: string }
-  | { requestId: string; documents: Record<ProjectDocumentKind, string> };
 
 export function mergeAgentProjectDocumentProposal(
   requestId: string,
@@ -417,6 +434,18 @@ const freshMetrics = (): GateMetrics => ({
   coreFrameBuilds: [],
   startedAt: performance.now(),
 });
+
+const MAX_METRIC_SAMPLES = 4000;
+
+/** Diagnostics samples are a sliding window; an unbounded array leaks for the session's lifetime. */
+function pushMetricSample(samples: number[], value: number) {
+  samples.push(value);
+  if (samples.length > MAX_METRIC_SAMPLES) samples.splice(0, samples.length - MAX_METRIC_SAMPLES / 2);
+}
+
+// Restored terminal screens travel beside the runtime map they belong to until that
+// map is committed; see hydrateRuntimes.
+const hydratedTerminalFrames = new WeakMap<Record<string, PaneRuntime>, Map<string, TerminalFrame>>();
 
 export const DESKTOP_ONBOARDING_VERSION = 1;
 const AGENT_ADAPTER_STORAGE_KEY = "wheeljack.agentAdapter";
@@ -517,6 +546,10 @@ export function App() {
   const [shortcuts, setShortcuts] = useState<ShortcutBindings>({ ...defaultShortcutBindings });
   const [compactWindow, setCompactWindow] = useState(false);
   const [smokeDiagnostics, setSmokeDiagnostics] = useState(false);
+  // Paint and round-trip samples only feed the diagnostics footer. Collecting them
+  // in a normal session re-rendered the shell on every keystroke echo.
+  const diagnosticsEnabledRef = useRef<boolean>(import.meta.env.DEV);
+  diagnosticsEnabledRef.current = import.meta.env.DEV || smokeDiagnostics;
   const [updateSmokeMode, setUpdateSmokeMode] = useState<"healthy" | "rollback" | null>(null);
   const [reviewCard, setReviewCard] = useState<OpsCard>();
   const [reviewEvidenceReady, setReviewEvidenceReady] = useState(false);
@@ -535,6 +568,8 @@ export function App() {
   const [startupReady, setStartupReady] = useState(false);
   const [safeStartupActive, setSafeStartupActive] = useState(false);
   const [recoveryNoticeOpen, setRecoveryNoticeOpen] = useState(false);
+  const [autonomyReviewPending, setAutonomyReviewPending] = useState(false);
+  const autonomyReviewPendingRef = useRef(false);
   const [onboardingVersion, setOnboardingVersion] = useState<number>();
   const [resettingPreferences, setResettingPreferences] = useState(false);
   const [preferencesStatus, setPreferencesStatus] = useState("");
@@ -596,6 +631,7 @@ export function App() {
   const pendingAgentCallsignsRef = useRef(new Set<string>());
   const metricsRef = useRef(freshMetrics());
   const inputSentAtRef = useRef<Record<string, number>>({});
+  const metricPaintCountRef = useRef(0);
   const writeQueuesRef = useRef<Record<string, Promise<void>>>({});
   const agentCompositionTimersRef = useRef<Record<string, number>>({});
   const pendingAgentCompositionsRef = useRef<Record<string, {
@@ -1039,22 +1075,24 @@ export function App() {
         });
       } else if (envelope.event === "terminal:frame") {
         const frame = envelope.payload as unknown as TerminalFrame;
-        if (frame.metrics) metrics.coreFrameBuilds.push(frame.metrics.frameBuildMs);
-        setRuntimes((current) => {
-          const runtime = Object.values(current).find(
-            (candidate) => (candidate.terminalSessionId ?? candidate.sessionId) === frame.sessionId,
-          );
-          if (!runtime) return current;
-          return {
-            ...current,
-            [runtime.nodeId]: {
-              ...runtime,
-              frame,
-              frameReceivedAt: performance.now(),
-              status: runtime.structured ? runtime.status : terminalFrameRuntimeStatus(runtime),
-            },
-          };
-        });
+        if (frame.metrics && diagnosticsEnabledRef.current) {
+          pushMetricSample(metrics.coreFrameBuilds, frame.metrics.frameBuildMs);
+        }
+        const runtime = Object.values(currentRuntimes()).find(
+          (candidate) => (candidate.terminalSessionId ?? candidate.sessionId) === frame.sessionId,
+        );
+        if (!runtime) return;
+        // Frames go straight to the pane's screen store. Only a real status change
+        // touches the runtime map, so terminal output never re-renders the shell.
+        publishTerminalFrame(runtime.nodeId, frame);
+        const status = terminalFrameRuntimeStatus(runtime);
+        if (status !== runtime.status) {
+          setRuntimes((current) => {
+            const live = current[runtime.nodeId];
+            if (!live || live.status === status) return current;
+            return { ...current, [runtime.nodeId]: { ...live, status } };
+          });
+        }
       } else if (envelope.event === "agent:protocol-update") {
         metrics.protocolUpdates++;
         const sessionId = stringValue(envelope.payload, "sessionId");
@@ -1104,7 +1142,7 @@ export function App() {
                   }
                 : current);
             }).catch(() => undefined);
-          }, 60);
+          }, 250);
         }
       } else if (envelope.event === "ops:scheduler-lease") {
         const projectId = stringValue(envelope.payload, "projectId");
@@ -1150,10 +1188,9 @@ export function App() {
               [attachedRuntime.nodeId]: {
                 ...current[attachedRuntime.nodeId],
                 terminalSessionId: undefined,
-                frame: undefined,
-                frameReceivedAt: undefined,
               },
             }));
+            clearTerminalFrames(attachedRuntime.nodeId);
           }
         } else {
           const endedAt = new Date().toISOString();
@@ -1268,6 +1305,8 @@ export function App() {
         agentProfilesRef.current = savedProfiles;
         setAgentAutonomyPolicy(savedAgentAutonomyPolicy);
         agentAutonomyPolicyRef.current = savedAgentAutonomyPolicy;
+        autonomyReviewPendingRef.current = agentAutonomyNeedsReview(savedAgentAutonomyPolicy, effectiveSettings);
+        setAutonomyReviewPending(autonomyReviewPendingRef.current);
         const safeStartup = Boolean(status.startupRecovery?.safeMode);
         setSafeStartupActive(safeStartup);
         setRecoveryNoticeOpen(status.startupRecovery?.previousUncleanShutdown === true);
@@ -1488,6 +1527,11 @@ export function App() {
     setSessions(sessions);
     setNodes(visibleNodes);
     setRuntimes(hydrated);
+    // Restored screens are published only once their runtimes are live, so the
+    // screen store never holds a pane the runtime map does not know about.
+    for (const [nodeId, frame] of hydratedTerminalFrames.get(hydrated) ?? []) {
+      publishTerminalFrame(nodeId, frame);
+    }
     layoutViewportRef.current = nextViewport;
     const initialFocus = leaves(root)[0] ?? null;
     setLayout(root);
@@ -1584,6 +1628,7 @@ export function App() {
     const sessionStatuses = referencedSessionIds.length
       ? await callCore<Record<string, { status: string; exitCode?: number; startedAt?: string; endedAt?: string }>>("session_statuses", { sessionIds: referencedSessionIds })
       : {};
+    const restoredFrames = new Map<string, TerminalFrame>();
     const pairs = await Promise.all(
       visibleNodes
         .filter((node) => node.kind === "shell_terminal" || node.kind === "agent_terminal")
@@ -1637,6 +1682,7 @@ export function App() {
                 sessionId: historySessionId,
                 displayOffset: 0,
               }).catch(() => undefined);
+              if (frame) restoredFrames.set(node.id, frame);
             } else if (transcript) {
               structuredLines = transcript.split(/\r?\n/).filter(Boolean);
               const parsed = await callCore<AgentParseResult>("agent_protocol_parse", {
@@ -1676,7 +1722,6 @@ export function App() {
               ),
               intent,
               promptDeliveries,
-              frame,
               transcript,
               structuredLines,
               messages,
@@ -1686,7 +1731,9 @@ export function App() {
           ];
         }),
     );
-    return Object.fromEntries(pairs);
+    const hydrated: Record<string, PaneRuntime> = Object.fromEntries(pairs);
+    hydratedTerminalFrames.set(hydrated, restoredFrames);
+    return hydrated;
   };
 
   const pickProject = async () => {
@@ -2610,7 +2657,7 @@ export function App() {
   const terminalWrite = (runtime: PaneRuntime, data: string | Uint8Array) => {
     const sessionId = runtime.terminalSessionId ?? (!runtime.structured ? runtime.sessionId : undefined);
     if (!sessionId) return;
-    inputSentAtRef.current[sessionId] = performance.now();
+    if (diagnosticsEnabledRef.current) inputSentAtRef.current[sessionId] = performance.now();
     const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
     const previous = writeQueuesRef.current[sessionId] ?? Promise.resolve();
     const pending = previous.catch(() => undefined).then(() => callCore<void>("pty_write", {
@@ -2639,14 +2686,7 @@ export function App() {
         sessionId,
         displayOffset,
       });
-      setRuntimes((current) => ({
-        ...current,
-        [runtime.nodeId]: {
-          ...current[runtime.nodeId],
-          frame,
-          frameReceivedAt: performance.now(),
-        },
-      }));
+      if (currentRuntimes()[runtime.nodeId]) publishTerminalFrame(runtime.nodeId, frame);
     } catch (cause) {
       setError(message(cause));
     }
@@ -2663,23 +2703,21 @@ export function App() {
           [runtime.nodeId]: {
             ...current[runtime.nodeId],
             terminalSessionId: undefined,
-            frame: undefined,
-            frameReceivedAt: undefined,
           },
         }));
+        clearTerminalFrames(runtime.nodeId);
         await callCore("pty_kill", { sessionId: runtime.terminalSessionId }).catch(() => undefined);
         return;
       }
       const attached = await callCore<Session>("agent_structured_terminal_attach", {
         sessionId: runtime.sessionId,
       });
+      clearTerminalFrames(runtime.nodeId);
       setRuntimes((current) => ({
         ...current,
         [runtime.nodeId]: {
           ...current[runtime.nodeId],
           terminalSessionId: attached.id,
-          frame: undefined,
-          frameReceivedAt: undefined,
         },
       }));
       setChatViews((current) => {
@@ -3291,6 +3329,9 @@ export function App() {
           if (!focusedPaneId) handled = false;
           else void closePane(focusedPaneId);
           break;
+        case "terminal.find":
+          if (!focusedPaneId || !sendPaneCommand(focusedPaneId, "terminal.find")) handled = false;
+          break;
         case "agent.focusComposer": {
           const runtime = focusedPaneId ? currentRuntimes()[focusedPaneId] : undefined;
           if (!focusedPaneId || !runtime?.structured) { handled = false; break; }
@@ -3319,6 +3360,7 @@ export function App() {
 
   const resetMetrics = () => {
     metricsRef.current = freshMetrics();
+    metricPaintCountRef.current = 0;
     inputSentAtRef.current = {};
     sequenceRef.current = undefined;
     setMetricVersion((value) => value + 1);
@@ -3371,28 +3413,32 @@ export function App() {
   };
 
   const recordPaint = useCallback((runtime: PaneRuntime, milliseconds: number) => {
+    if (!diagnosticsEnabledRef.current) return;
     const metrics = metricsRef.current;
     const now = performance.now();
     let measuredRoundTrip = false;
-    metrics.framePaints.push(milliseconds);
-    const inputSentAt = inputSentAtRef.current[runtime.sessionId];
+    pushMetricSample(metrics.framePaints, milliseconds);
+    const inputKey = runtime.terminalSessionId ?? runtime.sessionId;
+    const inputSentAt = inputSentAtRef.current[inputKey];
     if (inputSentAt !== undefined) {
-      metrics.inputPaints.push(now - inputSentAt);
-      delete inputSentAtRef.current[runtime.sessionId];
+      pushMetricSample(metrics.inputPaints, now - inputSentAt);
+      delete inputSentAtRef.current[inputKey];
       measuredRoundTrip = true;
     }
+    metricPaintCountRef.current++;
     if (
       measuredRoundTrip ||
-      metrics.framePaints.length === 1 ||
-      metrics.framePaints.length % 30 === 0
+      metricPaintCountRef.current === 1 ||
+      metricPaintCountRef.current % 30 === 0
     ) {
       setMetricVersion((value) => value + 1);
     }
   }, []);
 
   const recordResizePaint = useCallback((milliseconds: number) => {
+    if (!diagnosticsEnabledRef.current) return;
     const samples = metricsRef.current.resizePaints;
-    samples.push(milliseconds);
+    pushMetricSample(samples, milliseconds);
     if (samples.length === 1 || samples.length % 30 === 0) setMetricVersion((value) => value + 1);
   }, []);
 
@@ -3888,6 +3934,8 @@ export function App() {
       setAgentProfiles(nextProfiles);
       agentProfilesRef.current = nextProfiles;
       setAgentAutonomyPolicy(nextAgentAutonomyPolicy);
+      autonomyReviewPendingRef.current = false;
+      setAutonomyReviewPending(false);
       setShortcuts(nextShortcuts);
       shortcutsRef.current = nextShortcuts;
       setAdapters(nextAdapters);
@@ -4578,13 +4626,34 @@ export function App() {
     setReviewCard((current) => current?.id === card.id ? update(current) : current);
   };
 
+  const markAgentAutonomyReviewed = () => {
+    if (!autonomyReviewPendingRef.current) return;
+    autonomyReviewPendingRef.current = false;
+    setAutonomyReviewPending(false);
+    void callCore("settings_import", { settings: { agentAutonomyReviewed: true } })
+      .catch((cause) => setError(`Could not save the autonomy review: ${message(cause)}`));
+  };
+
   const updateAgentAutonomyPolicy = (patch: Partial<AgentAutonomyPolicy>) => {
+    // Choosing any action mode is the review the migrated profile was waiting for.
+    if (AGENT_AUTONOMY_MUTATING_ACTIONS.some((action) => action in patch) || patch.enabled === false) {
+      markAgentAutonomyReviewed();
+    }
     setAgentAutonomyPolicy((current) => {
       const next = normalizeAgentAutonomyPolicy({ ...current, ...patch });
       agentAutonomyPolicyRef.current = next;
       queueSettingsSave(preferencesRef.current, agentProfilesRef.current, shortcutsRef.current);
       return next;
     });
+  };
+
+  const resolveAgentAutonomyReview = (choice: "ask" | "keep") => {
+    if (choice === "ask") {
+      updateAgentAutonomyPolicy(Object.fromEntries(
+        AGENT_AUTONOMY_MUTATING_ACTIONS.map((action) => [action, "ask"]),
+      ) as Partial<AgentAutonomyPolicy>);
+    }
+    markAgentAutonomyReviewed();
   };
 
   const queueOpsTaskLaneCleanup = async (
@@ -6456,7 +6525,18 @@ export function App() {
     if (!autonomousPickup) return;
     schedulerLeaseHandlerRef.current?.();
   }, [autonomousPickup, opsState]);
+  // The heartbeat must restart only when the set of live leases changes. Depending on
+  // `runtimes` itself re-ran it, and sent a heartbeat per lease, on every protocol tick.
+  const activeLeaseKey = useMemo(() => nodes
+    .map((node) => {
+      const leaseId = stringValue(node.data, "schedulerLeaseId");
+      return leaseId && isActiveSessionStatus(runtimes[node.id]?.status ?? "") ? leaseId : "";
+    })
+    .filter(Boolean)
+    .sort()
+    .join("|"), [nodes, runtimes]);
   useEffect(() => {
+    if (!activeLeaseKey) return;
     const heartbeat = () => {
       for (const node of nodesRef.current) {
         const leaseId = stringValue(node.data, "schedulerLeaseId");
@@ -6471,7 +6551,7 @@ export function App() {
     heartbeat();
     const timer = window.setInterval(heartbeat, 30_000);
     return () => window.clearInterval(timer);
-  }, [nodes, runtimes]);
+  }, [activeLeaseKey]);
   useEffect(() => {
     for (const node of nodes) {
       const leaseId = stringValue(node.data, "schedulerLeaseId");
@@ -7135,6 +7215,20 @@ export function App() {
               </div>
             </aside>
           )}
+          {!onboardingVisible && autonomyReviewPending && !(surface === "settings" && settingsPage === "agents") && (
+            <aside className="wj-startup-recovery" role="status" aria-label="Agent autonomy review">
+              <span className="wj-startup-recovery-icon"><RefreshCw /></span>
+              <div>
+                <strong>Review what agents may do on their own</strong>
+                <p>This profile was carried over from an earlier version and lets agents message peers, start child agents, hand off tasks, and request review without asking.</p>
+              </div>
+              <div className="wj-startup-recovery-actions">
+                <Button variant="ghost" size="xs" onClick={() => { setSettingsPage("agents"); showSurface("settings"); }}>Review settings</Button>
+                <Button variant="ghost" size="xs" onClick={() => resolveAgentAutonomyReview("keep")}>Keep allowing</Button>
+                <Button size="xs" onClick={() => resolveAgentAutonomyReview("ask")}>Ask every time</Button>
+              </div>
+            </aside>
+          )}
           {!onboardingVisible && errorToasts.map((toast) => (
             <Toast.Root
               className="wj-error-toast"
@@ -7683,6 +7777,8 @@ export function App() {
               onAdapter={selectAgentAdapter}
               onAgentProfile={updateAgentProfile}
               onAgentAutonomyPolicy={updateAgentAutonomyPolicy}
+              autonomyReviewPending={autonomyReviewPending}
+              onAgentAutonomyReview={resolveAgentAutonomyReview}
               onRefreshAgentControlAudit={() => void refreshAgentControlAudit()}
               onRescan={() => void rescanAdapters()}
               onVerify={() => void verifyAdapter()}
@@ -8237,193 +8333,6 @@ export function nextCanvasName(canvases: Array<Pick<Canvas, "name">>): string {
   return `Canvas ${index}`;
 }
 
-export function defaultAgentProfiles(): AgentProfile[] {
-  return [
-    { adapterId: "codex-cli", provider: "openai", model: "gpt-5.4-mini", thinking: "low", approvalPolicy: "on-request" },
-    { adapterId: "claude-code", provider: "anthropic", model: "haiku", thinking: "low", approvalPolicy: "manual" },
-    { adapterId: "opencode", provider: "openai", model: "openai/gpt-5.6-luna", thinking: "minimal", approvalPolicy: "ask" },
-    { adapterId: "pi-coding-agent", provider: "openai-codex", model: "gpt-5.4-mini", thinking: "minimal", approvalPolicy: "" },
-  ];
-}
-
-function agentProfilesFromSettings(settings: JsonObject): AgentProfile[] {
-  const saved = Array.isArray(settings.agentProfiles) ? settings.agentProfiles : [];
-  const byId = new Map(saved.flatMap((value) => {
-    if (!value || typeof value !== "object") return [];
-    const profile = value as Record<string, unknown>;
-    return typeof profile.adapterId === "string" ? [[profile.adapterId, profile] as const] : [];
-  }));
-  return defaultAgentProfiles().map((fallback) => {
-    const savedProfile = byId.get(fallback.adapterId);
-    if (!savedProfile) return fallback;
-    return validAgentProfilePatch(fallback, {
-      provider: typeof savedProfile.provider === "string" ? savedProfile.provider : fallback.provider,
-      model: typeof savedProfile.model === "string" ? savedProfile.model : fallback.model,
-      thinking: typeof savedProfile.thinking === "string" ? savedProfile.thinking as AgentProfile["thinking"] : fallback.thinking,
-      approvalPolicy: typeof savedProfile.approvalPolicy === "string" ? savedProfile.approvalPolicy : fallback.approvalPolicy,
-    });
-  });
-}
-
-function validAgentProfilePatch(profile: AgentProfile, patch: Partial<AgentProfile>): AgentProfile {
-  const thinking = patch.thinking && agentEffortOptions(profile.adapterId).includes(patch.thinking)
-    ? patch.thinking
-    : profile.thinking;
-  return {
-    ...profile,
-    provider: patch.provider && safeAgentToken(patch.provider, 64) ? patch.provider.trim() : profile.provider,
-    model: patch.model && safeAgentToken(patch.model, 128) ? patch.model.trim() : profile.model,
-    thinking,
-    approvalPolicy: patch.approvalPolicy === "" || (patch.approvalPolicy && safeAgentToken(patch.approvalPolicy, 32))
-      ? patch.approvalPolicy.trim()
-      : profile.approvalPolicy,
-  };
-}
-
-export function agentLaunchArgs(profile?: AgentProfile): string[] {
-  if (!profile) return [];
-  switch (profile.adapterId) {
-    case "codex-cli":
-      return ["-c", `model="${profile.model}"`, "-c", `model_reasoning_effort="${profile.thinking}"`, "-c", `approval_policy="${profile.approvalPolicy}"`];
-    case "claude-code": {
-      const args = ["--model", profile.model];
-      if (["low", "medium", "high", "xhigh", "max"].includes(profile.thinking)) args.push("--effort", profile.thinking);
-      if (profile.approvalPolicy) args.push("--permission-mode", profile.approvalPolicy);
-      return args;
-    }
-    case "opencode":
-      return [];
-    case "pi-coding-agent":
-      return ["--provider", profile.provider, "--model", profile.model, "--thinking", profile.thinking];
-    default:
-      return [];
-  }
-}
-
-export function agentProjectAccessConfig(profile: AgentProfile | undefined, agentAccess: AgentAccessMode, intent: AgentSessionIntent = "code"): { approvalPolicy?: string; sandbox?: string } {
-  if (!profile) return {};
-  if (intent === "ask") {
-    if (profile.adapterId === "codex-cli") return { approvalPolicy: "never", sandbox: "read-only" };
-    if (profile.adapterId === "claude-code") return { approvalPolicy: "plan" };
-    return {};
-  }
-  const approvalPolicy = agentAccess === "full"
-    ? profile.adapterId === "codex-cli" ? "never"
-      : profile.adapterId === "claude-code" ? "bypassPermissions"
-        : profile.adapterId === "opencode" ? "allow"
-          : profile.approvalPolicy
-    : profile.approvalPolicy;
-  return {
-    ...(approvalPolicy ? { approvalPolicy } : {}),
-    ...(profile.adapterId === "codex-cli"
-      ? { sandbox: agentAccess === "full" ? "danger-full-access" : "workspace-write" }
-      : {}),
-  };
-}
-
-export function supportsAskIntent(adapterId: string): boolean {
-  return adapterId === "codex-cli" || adapterId === "claude-code";
-}
-
-export function defaultAgentAutonomyPolicy(): AgentAutonomyPolicy {
-  return {
-    enabled: true,
-    listAgents: "allow",
-    sendMessage: "ask",
-    spawnAgent: "ask",
-    handoffTask: "ask",
-    requestReview: "ask",
-    resolveFileConflict: "ask",
-    maxDepth: 2,
-    maxChildrenPerAgent: 3,
-    maxConcurrentAgents: 8,
-    maxActionsPerMinute: 20,
-  };
-}
-
-export function normalizeAgentAutonomyPolicy(policy: AgentAutonomyPolicy): AgentAutonomyPolicy {
-  const mode = (value: unknown) => ["allow", "ask", "deny"].includes(String(value))
-    ? value as AgentAutonomyPolicy["listAgents"]
-    : "deny";
-  const bounded = (value: unknown, fallback: number, max: number) => Math.min(max, Math.max(1,
-    typeof value === "number" && Number.isFinite(value) ? Math.round(value) : fallback));
-  return {
-    enabled: policy.enabled !== false,
-    listAgents: mode(policy.listAgents),
-    sendMessage: mode(policy.sendMessage),
-    spawnAgent: mode(policy.spawnAgent),
-    handoffTask: mode(policy.handoffTask),
-    requestReview: mode(policy.requestReview),
-    resolveFileConflict: mode(policy.resolveFileConflict),
-    maxDepth: bounded(policy.maxDepth, 2, 4),
-    maxChildrenPerAgent: bounded(policy.maxChildrenPerAgent, 3, 8),
-    maxConcurrentAgents: bounded(policy.maxConcurrentAgents, 8, 16),
-    maxActionsPerMinute: bounded(policy.maxActionsPerMinute, 20, 60),
-  };
-}
-
-export function agentAutonomyPolicyFromSettings(settings: JsonObject): AgentAutonomyPolicy {
-  const source = settings.agentAutonomyPolicy;
-  if (!source || typeof source !== "object" || Array.isArray(source)) return defaultAgentAutonomyPolicy();
-  return normalizeAgentAutonomyPolicy({
-    ...defaultAgentAutonomyPolicy(),
-    ...source as Partial<AgentAutonomyPolicy>,
-  });
-}
-
-export function agentLaunchConfig(profile?: AgentProfile, agentAccess?: AgentAccessMode, intent: AgentSessionIntent = "code") {
-  const access = agentAccess ? agentProjectAccessConfig(profile, agentAccess, intent) : {};
-  const launchProfile = profile && typeof access.approvalPolicy === "string"
-    ? { ...profile, approvalPolicy: access.approvalPolicy }
-    : profile;
-  const args = agentLaunchArgs(launchProfile);
-  if (profile?.adapterId === "pi-coding-agent" && agentAccess) {
-    args.push(agentAccess === "full" ? "--approve" : "--no-approve");
-  }
-  return {
-    args,
-    ...(profile ? { provider: profile.provider, model: profile.model, thinking: profile.thinking } : {}),
-    ...(profile?.approvalPolicy ? { approvalPolicy: profile.approvalPolicy } : {}),
-    ...access,
-  };
-}
-
-export function agentReadinessArgs(profile?: AgentProfile, agentAccess?: AgentAccessMode, intent: AgentSessionIntent = "code"): string[] {
-  return intent === "ask"
-    ? agentLaunchArgs(profile)
-    : agentLaunchConfig(profile, agentAccess, intent).args;
-}
-
-function agentVerificationConfig(profile?: AgentProfile, agentAccess?: AgentAccessMode) {
-  return profile?.adapterId === "opencode"
-    ? agentLaunchConfig(profile, agentAccess)
-    : { args: agentReadinessArgs(profile, agentAccess) };
-}
-
-export function staleAdapterAfterProfileChange(
-  adapter: Adapter,
-  previousProfile?: AgentProfile,
-  nextProfile?: AgentProfile,
-): Adapter {
-  if (
-    adapter.id !== previousProfile?.adapterId ||
-    adapter.id !== nextProfile?.adapterId ||
-    adapter.probe?.verificationStatus !== "verified" ||
-    JSON.stringify(agentVerificationConfig(previousProfile)) ===
-      JSON.stringify(agentVerificationConfig(nextProfile))
-  ) {
-    return adapter;
-  }
-  return {
-    ...adapter,
-    probe: {
-      ...adapter.probe,
-      verificationStatus: "stale",
-      message: "Agent launch configuration changed since verification. Verify again.",
-    },
-  };
-}
-
 function stressCommand(platform: string): string {
   return platform === "windows"
     ? `powershell -NoProfile -Command "$e=[char]27; 1..240 | ForEach-Object { Write-Output \\"$e[3$($_%8)mwheeljack frame $_ ✓$e[0m\\" }"\r`
@@ -8876,18 +8785,6 @@ function neighborPane(
   return candidates.sort((left, right) => left.score - right.score)[0]?.id ?? currentId;
 }
 
-function stringValue(value: JsonObject, key: string): string | undefined {
-  return typeof value[key] === "string" ? value[key] : undefined;
-}
-
-function numberValue(value: JsonObject, key: string): number | undefined {
-  return typeof value[key] === "number" ? value[key] : undefined;
-}
-
-function message(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause);
-}
-
 async function probeAdapters(adapters: Adapter[], profiles: AgentProfile[], agentAccess?: AgentAccessMode): Promise<Adapter[]> {
   return Promise.all(adapters.map(async (adapter) => {
     if (!adapter.enabled || adapter.id === "generic-shell" || !adapter.supportsStructured) {
@@ -8984,466 +8881,4 @@ function projectDocumentTemplate(kind: "prd" | "tdd", name: string): string {
   return kind === "prd"
     ? `# ${name} product requirements\n\n## Outcome\n\nDescribe the user-visible outcome.\n\n## Workflow\n\n1. Define the primary workflow.\n2. Identify approval and recovery points.\n\n## Constraints\n\n- Local-first by default.\n- Preserve existing project and session data.\n\n## Acceptance criteria\n\n- The workflow is usable with keyboard and screen reader.\n- Packaged Windows and macOS builds behave consistently.\n`
     : `# ${name} technical design\n\n## Architecture\n\nReact owns presentation; wheeljack-core owns durable state and native sessions.\n\n## Data contracts\n\nDocument protocol-v2 requests, events, and recovery behavior.\n\n## Risks\n\n- Terminal fidelity under concurrent output.\n- Platform differences between WebView2 and WKWebView.\n\n## Validation\n\n- Focused reducer and host tests.\n- Actual Tauri runtime interaction.\n- Packaged smoke test on Windows and macOS.\n`;
-}
-
-export function parseAgentTaskCardProposals(text: string): AgentTaskCardProposal[] {
-  const marker = "wheeljack.task_cards ";
-  const values: string[] = [text];
-  try {
-    const visit = (value: unknown) => {
-      if (typeof value === "string") values.push(value);
-      else if (Array.isArray(value)) value.forEach(visit);
-      else if (value && typeof value === "object") Object.values(value).forEach(visit);
-    };
-    visit(JSON.parse(text));
-  } catch {
-    // Raw line protocols are valid too.
-  }
-  const proposals = new Map<string, AgentTaskCardProposal>();
-  for (const value of values) {
-    for (const line of value.split(/\r?\n/)) {
-      const index = line.indexOf(marker);
-      if (index < 0) continue;
-      try {
-        const raw = JSON.parse(line.slice(index + marker.length)) as Record<string, unknown>;
-        if (typeof raw.requestId !== "string" || !raw.requestId.trim() || !Array.isArray(raw.cards) || raw.cards.length < 1 || raw.cards.length > 8) continue;
-        const cards = raw.cards.flatMap((candidate): AgentTaskCardDraft[] => {
-          if (!candidate || typeof candidate !== "object") return [];
-          const card = candidate as Record<string, unknown>;
-          const priority = typeof card.priority === "string" ? card.priority : "normal";
-          const reviewPolicy = typeof card.reviewPolicy === "string" ? card.reviewPolicy : "agent";
-          const dependencyKeys = card.dependencyKeys ?? [];
-          const existingDependencyIds = card.existingDependencyIds ?? [];
-          const workerSpecialist = specialistSuggestion(card.workerSpecialist);
-          const reviewerSpecialist = specialistSuggestion(card.reviewerSpecialist);
-          if (
-            typeof card.key !== "string"
-            || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(card.key)
-            || typeof card.title !== "string"
-            || !card.title.trim()
-            || typeof card.detail !== "string"
-            || !card.detail.trim()
-            || !["low", "normal", "high"].includes(priority)
-            || typeof card.definitionOfDone !== "string"
-            || !card.definitionOfDone.trim()
-            || typeof card.verificationCommand !== "string"
-            || !card.verificationCommand.trim()
-            || !["human", "agent", "either"].includes(reviewPolicy)
-            || !Array.isArray(dependencyKeys)
-            || dependencyKeys.some((key) => typeof key !== "string")
-            || !Array.isArray(existingDependencyIds)
-            || existingDependencyIds.some((id) => typeof id !== "string")
-            || (card.workerSpecialist !== undefined && !workerSpecialist)
-            || (card.reviewerSpecialist !== undefined && !reviewerSpecialist)
-          ) return [];
-          return [{
-            key: card.key,
-            title: card.title.trim(),
-            detail: card.detail.trim(),
-            priority: priority as AgentTaskCardDraft["priority"],
-            definitionOfDone: card.definitionOfDone.trim(),
-            constraints: typeof card.constraints === "string" ? card.constraints.trim() : "",
-            verificationCommand: card.verificationCommand.trim(),
-            reviewPolicy: reviewPolicy as AgentTaskCardDraft["reviewPolicy"],
-            dependencyKeys: dependencyKeys.map((key) => key.trim()),
-            existingDependencyIds: existingDependencyIds.map((id) => id.trim()),
-            workerSpecialist,
-            reviewerSpecialist,
-          }];
-        });
-        if (cards.length !== raw.cards.length || new Set(cards.map((card) => card.key)).size !== cards.length) continue;
-        const proposal = { requestId: raw.requestId, cards };
-        proposals.set(JSON.stringify(proposal), proposal);
-      } catch {
-        // Ignore partial streaming lines until the complete proposal arrives.
-      }
-    }
-  }
-  return [...proposals.values()];
-}
-
-export function agentTaskCardsFromProposal(
-  proposal: AgentTaskCardProposal,
-  state: OpsState,
-  createId: () => string = () => crypto.randomUUID().replaceAll("-", ""),
-): OpsCard[] {
-  const existingIds = new Set(state.cards.map((card) => card.id));
-  const knownTitles = new Set(state.cards.map((card) => card.title.trim().toLocaleLowerCase()));
-  const idsByKey = new Map(proposal.cards.map((card) => [card.key, createId()]));
-  const visiting = new Set<string>();
-  const visited = new Set<string>();
-  const visit = (key: string) => {
-    if (visited.has(key)) return;
-    if (visiting.has(key)) throw new Error("New task dependencies contain a cycle.");
-    const card = proposal.cards.find((candidate) => candidate.key === key);
-    if (!card) throw new Error(`New task dependency ${key} does not exist.`);
-    visiting.add(key);
-    for (const dependencyKey of card.dependencyKeys) visit(dependencyKey);
-    visiting.delete(key);
-    visited.add(key);
-  };
-  for (const card of proposal.cards) {
-    const normalizedTitle = card.title.trim().toLocaleLowerCase();
-    if (knownTitles.has(normalizedTitle)) throw new Error(`Task title already exists: ${card.title}`);
-    knownTitles.add(normalizedTitle);
-    if (card.dependencyKeys.includes(card.key)) throw new Error(`Task ${card.title} cannot depend on itself.`);
-    if (card.existingDependencyIds.some((id) => !existingIds.has(id))) throw new Error(`Task ${card.title} references an unknown existing dependency.`);
-    visit(card.key);
-  }
-  const queuedColumnId = columnIdForRole(state, "queued");
-  return proposal.cards.map((card) => ({
-    id: idsByKey.get(card.key)!,
-    columnId: queuedColumnId,
-    title: card.title,
-    detail: card.detail,
-    assignee: "Unassigned",
-    priority: card.priority,
-    assigneeIds: [],
-    agentStatuses: {},
-    expectedFiles: [],
-    lastNote: "",
-    definitionOfDone: card.definitionOfDone,
-    constraints: card.constraints,
-    verificationCommand: card.verificationCommand,
-    reviewPolicy: card.reviewPolicy,
-    workerSpecialist: card.workerSpecialist,
-    reviewerSpecialist: card.reviewerSpecialist,
-    dependencyIds: [...new Set([
-      ...card.dependencyKeys.map((key) => idsByKey.get(key)!),
-      ...card.existingDependencyIds,
-    ])],
-  }));
-}
-
-export function parseProjectDocumentProposals(line: string): AgentProjectDocumentProposal[] {
-  const values: string[] = [line];
-  try {
-    const visit = (value: unknown) => {
-      if (typeof value === "string") values.push(value);
-      else if (Array.isArray(value)) value.forEach(visit);
-      else if (value && typeof value === "object") Object.values(value).forEach(visit);
-    };
-    visit(JSON.parse(line));
-  } catch {
-    // Raw line protocols are valid too.
-  }
-  const proposals = new Map<string, AgentProjectDocumentProposal>();
-  for (const value of values) {
-    for (const candidate of value.split(/\r?\n/)) {
-      for (const marker of ["wheeljack.project_document ", "wheeljack.project_documents "]) {
-        const index = candidate.indexOf(marker);
-        if (index < 0) continue;
-        try {
-          const proposal = JSON.parse(candidate.slice(index + marker.length)) as Record<string, unknown>;
-          if (marker.endsWith("documents ")) {
-            const documents = proposal.documents as Record<string, unknown> | undefined;
-            if (
-              typeof proposal.requestId === "string" &&
-              documents &&
-              ["kanban", "prd", "tdd"].every((kind) => typeof documents[kind] === "string")
-            ) {
-              const parsed = {
-                requestId: proposal.requestId,
-                documents: {
-                  kanban: documents.kanban as string,
-                  prd: documents.prd as string,
-                  tdd: documents.tdd as string,
-                },
-              };
-              proposals.set(JSON.stringify(parsed), parsed);
-            }
-          } else if (
-            typeof proposal.requestId === "string" &&
-            ["kanban", "prd", "tdd"].includes(String(proposal.kind)) &&
-            typeof proposal.content === "string"
-          ) {
-            const parsed = proposal as { requestId: string; kind: ProjectDocumentKind; content: string };
-            proposals.set(JSON.stringify(parsed), parsed);
-          }
-        } catch {
-          // Ignore partial streaming lines until the complete proposal arrives.
-        }
-      }
-    }
-  }
-  return [...proposals.values()];
-}
-
-export function parseProjectDocumentProposal(line: string): AgentProjectDocumentProposal | undefined {
-  return parseProjectDocumentProposals(line)[0];
-}
-
-export function parseAgentControlRequests(text: string): AgentControlRequest[] {
-  const marker = "wheeljack.control ";
-  const values: string[] = [text];
-  try {
-    const visit = (value: unknown) => {
-      if (typeof value === "string") values.push(value);
-      else if (Array.isArray(value)) value.forEach(visit);
-      else if (value && typeof value === "object") Object.values(value).forEach(visit);
-    };
-    visit(JSON.parse(text));
-  } catch {
-    // Raw line protocols are valid too.
-  }
-  const requests = new Map<string, AgentControlRequest>();
-  for (const value of values) {
-    for (const line of value.split(/\r?\n/)) {
-      const index = line.indexOf(marker);
-      if (index < 0) continue;
-      try {
-        const raw = JSON.parse(line.slice(index + marker.length).trim()) as Record<string, unknown>;
-        const action = raw.action;
-        if (
-          typeof raw.id !== "string" ||
-          !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(raw.id) ||
-          !["list_agents", "send_message", "spawn_agent", "handoff_task", "request_review", "resolve_file_conflict"].includes(String(action))
-        ) continue;
-        const request: AgentControlRequest = {
-          id: raw.id,
-          action: action as AgentControlRequest["action"],
-          target: typeof raw.target === "string" ? raw.target : undefined,
-          message: typeof raw.message === "string" ? raw.message : undefined,
-          taskId: typeof raw.taskId === "string" ? raw.taskId : undefined,
-          adapterId: typeof raw.adapterId === "string" ? raw.adapterId : undefined,
-          files: Array.isArray(raw.files) ? raw.files.filter((file): file is string => typeof file === "string") : undefined,
-        };
-        if (
-          (["send_message", "spawn_agent"].includes(request.action) && !request.message?.trim()) ||
-          (request.action === "send_message" && !request.target?.trim()) ||
-          (["handoff_task", "request_review", "resolve_file_conflict"].includes(request.action) && !request.taskId?.trim()) ||
-          (request.action === "resolve_file_conflict" && (
-            !Array.isArray(raw.files) || raw.files.some((file) => typeof file !== "string")
-          ))
-        ) continue;
-        requests.set(request.id, request);
-      } catch {
-        // Ignore partial streaming lines until the complete directive arrives.
-      }
-    }
-  }
-  return [...requests.values()];
-}
-
-export function parseOpsTaskContractProposal(text: string): {
-  taskId: string;
-  definitionOfDone: string;
-  constraints: string;
-  verificationCommand: string;
-} | undefined {
-  const marker = "wheeljack.ops_contract ";
-  for (const line of text.split(/\r?\n/)) {
-    const index = line.indexOf(marker);
-    if (index < 0) continue;
-    try {
-      const raw = JSON.parse(line.slice(index + marker.length).trim()) as Record<string, unknown>;
-      if (
-        typeof raw.taskId !== "string" || !raw.taskId.trim() ||
-        typeof raw.definitionOfDone !== "string" || !raw.definitionOfDone.trim() ||
-        typeof raw.verificationCommand !== "string" || !raw.verificationCommand.trim()
-      ) continue;
-      return {
-        taskId: raw.taskId,
-        definitionOfDone: raw.definitionOfDone.trim(),
-        constraints: typeof raw.constraints === "string" ? raw.constraints.trim() : "",
-        verificationCommand: raw.verificationCommand.trim(),
-      };
-    } catch {
-      // Ignore malformed contract directives and leave the card visibly incomplete.
-    }
-  }
-  return undefined;
-}
-
-function withoutOpsTaskContractProposal(text: string): string {
-  return text.split(/\r?\n/)
-    .filter((line) => !line.includes("wheeljack.ops_contract "))
-    .join("\n")
-    .trim();
-}
-
-export function parseOpsDecompositionProposal(line: string): OpsDecompositionProposal | undefined {
-  const marker = "wheeljack.ops_decomposition ";
-  const values: string[] = [line];
-  try {
-    const visit = (value: unknown) => {
-      if (typeof value === "string") values.push(value);
-      else if (Array.isArray(value)) value.forEach(visit);
-      else if (value && typeof value === "object") Object.values(value).forEach(visit);
-    };
-    visit(JSON.parse(line));
-  } catch {
-    // Raw line protocols are valid too.
-  }
-  for (const value of values) {
-    const index = value.indexOf(marker);
-    if (index < 0) continue;
-    try {
-      const raw = JSON.parse(value.slice(index + marker.length)) as Record<string, unknown>;
-      if (typeof raw.requestId !== "string" || typeof raw.parentId !== "string" || !Array.isArray(raw.tasks) || raw.tasks.length < 2 || raw.tasks.length > 6) continue;
-      const tasks = raw.tasks.flatMap((candidate): OpsDecompositionTaskDraft[] => {
-        if (!candidate || typeof candidate !== "object") return [];
-        const task = candidate as Record<string, unknown>;
-        if (
-          typeof task.key !== "string" ||
-          !/^[a-z0-9][a-z0-9-]{0,39}$/.test(task.key) ||
-          typeof task.title !== "string" ||
-          typeof task.detail !== "string" ||
-          typeof task.definitionOfDone !== "string" ||
-          !task.definitionOfDone.trim() ||
-          typeof task.verificationCommand !== "string" ||
-          !task.verificationCommand.trim()
-        ) return [];
-        return [{
-          key: task.key,
-          title: task.title,
-          detail: task.detail,
-          definitionOfDone: typeof task.definitionOfDone === "string" ? task.definitionOfDone : "",
-          constraints: typeof task.constraints === "string" ? task.constraints : "",
-          verificationCommand: typeof task.verificationCommand === "string" ? task.verificationCommand : "",
-          expectedFiles: Array.isArray(task.expectedFiles) ? task.expectedFiles.filter((file): file is string => typeof file === "string") : [],
-          dependencyKeys: Array.isArray(task.dependencyKeys) ? task.dependencyKeys.filter((key): key is string => typeof key === "string") : [],
-          agentId: typeof task.agentId === "string" ? task.agentId : undefined,
-          workerSpecialist: specialistSuggestion(task.workerSpecialist),
-          reviewerSpecialist: specialistSuggestion(task.reviewerSpecialist),
-        }];
-      });
-      const keys = new Set(tasks.map((task) => task.key));
-      if (
-        tasks.length !== raw.tasks.length ||
-        raw.tasks.some((candidate) => {
-          if (!candidate || typeof candidate !== "object") return true;
-          const task = candidate as Record<string, unknown>;
-          return (task.workerSpecialist !== undefined && !specialistSuggestion(task.workerSpecialist))
-            || (task.reviewerSpecialist !== undefined && !specialistSuggestion(task.reviewerSpecialist));
-        }) ||
-        keys.size !== tasks.length ||
-        tasks.some((task) => task.dependencyKeys.some((key) => !keys.has(key) || key === task.key)) ||
-        opsDecompositionHasCycle(tasks)
-      ) continue;
-      return { requestId: raw.requestId, parentId: raw.parentId, tasks };
-    } catch {
-      // Ignore partial streaming lines until the complete proposal arrives.
-    }
-  }
-  return undefined;
-}
-
-function opsDecompositionTaskId(parentId: string, key: string) {
-  return `${parentId}:${key}`;
-}
-
-function opsDecompositionTaskPrompt(parent: OpsCard, task: OpsDecompositionTaskDraft) {
-  return [
-    `Work on Ops child task: ${task.title}`,
-    `Parent task: ${parent.title}`,
-    task.detail,
-    task.definitionOfDone ? `Definition of done:\n${task.definitionOfDone}` : "",
-    task.constraints ? `Constraints:\n${task.constraints}` : "",
-    task.verificationCommand ? `Verification:\n${task.verificationCommand}` : "",
-    task.expectedFiles.length ? `Expected files:\n${task.expectedFiles.map((file) => `- ${file}`).join("\n")}` : "",
-  ].filter(Boolean).join("\n\n");
-}
-
-export function preferencesFromSettings(settings: JsonObject): UiPreferences {
-  const stored = settings.desktopUiPreferences;
-  const source = stored && typeof stored === "object" ? stored as Partial<UiPreferences> : {};
-  const supportedSource = Object.fromEntries(
-    Object.entries(source).filter(([key]) => key !== "paneHeaderHeight" && key !== "showSuggestions"),
-  ) as Partial<UiPreferences>;
-  const expandedProjectIds = Array.isArray(source.expandedProjectIds)
-    ? [...new Set(source.expandedProjectIds.filter((id): id is string => typeof id === "string").slice(0, 128))]
-    : [];
-  const lastCanvasByProject = source.lastCanvasByProject && typeof source.lastCanvasByProject === "object" && !Array.isArray(source.lastCanvasByProject)
-    ? Object.fromEntries(Object.entries(source.lastCanvasByProject).filter((entry): entry is [string, string] => typeof entry[1] === "string").slice(0, 128))
-    : {};
-  const floorRailWidthByProject = source.floorRailWidthByProject && typeof source.floorRailWidthByProject === "object" && !Array.isArray(source.floorRailWidthByProject)
-    ? Object.fromEntries(Object.entries(source.floorRailWidthByProject)
-      .filter((entry): entry is [string, number] => typeof entry[1] === "number" && Number.isFinite(entry[1]))
-      .slice(0, 128)
-      .map(([projectId, width]) => [projectId, normalizeFloorRailWidth(width)]))
-    : {};
-  const customThemes = Array.isArray(source.customThemes) ? source.customThemes.flatMap((theme) => {
-    try {
-      return [validateTheme(theme)];
-    } catch {
-      return [];
-    }
-  }) : [];
-  return {
-    ...defaultUiPreferences,
-    ...supportedSource,
-    appearanceMode: source.appearanceMode === "system" ? "system" : "fixed",
-    fixedThemeId: typeof source.fixedThemeId === "string"
-      ? source.fixedThemeId
-      : source.theme === "paper" || settings.theme === "mono-light" ? "mono-light" : "mono-dark",
-    systemLightThemeId: typeof source.systemLightThemeId === "string" ? source.systemLightThemeId : "mono-light",
-    systemDarkThemeId: typeof source.systemDarkThemeId === "string" ? source.systemDarkThemeId : "mono-dark",
-    customThemes,
-    showStickerLensBackground: source.showStickerLensBackground !== false,
-    headingFontFamily: typeof source.headingFontFamily === "string" ? source.headingFontFamily : defaultUiPreferences.headingFontFamily,
-    sidebarCollapsed: source.sidebarCollapsed === true,
-    expandedProjectIds,
-    lastCanvasByProject,
-    floorRailWidthByProject,
-    utilityPanelWidth: Math.min(560, Math.max(320, typeof source.utilityPanelWidth === "number" ? source.utilityPanelWidth : 400)),
-    utilityPanelTab: source.utilityPanelTab === "git" || source.utilityPanelTab === "history" ? source.utilityPanelTab : "inbox",
-    theme: source.theme === "paper" || settings.theme === "mono-light" ? "paper" : "graphite",
-    uiFontFamily: typeof source.uiFontFamily === "string"
-      ? source.uiFontFamily === "Inter" ? "Inter Variable" : source.uiFontFamily
-      : normalizeUiFont(typeof settings.appFontFamily === "string" ? settings.appFontFamily : defaultUiPreferences.uiFontFamily),
-    codeFontFamily: typeof source.codeFontFamily === "string"
-      ? source.codeFontFamily
-      : typeof settings.monoFontFamily === "string" ? settings.monoFontFamily : defaultUiPreferences.codeFontFamily,
-    uiScale: normalizeUiScale(source.uiScale),
-  };
-}
-
-export function utilityPanelSelection(open: boolean, tab: UtilityPanelTab, requested: UtilityPanelTab) {
-  return { open: tab === requested ? !open : true, tab: requested };
-}
-
-export function normalizeUiFont(value: string): string {
-  return ["Segoe UI Variable Text", "Inter"].includes(value) ? defaultUiPreferences.uiFontFamily : value;
-}
-
-export function normalizeUiScale(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value)
-    ? Math.min(2, Math.max(.5, Math.round(value * 10) / 10))
-    : 1;
-}
-
-export function normalizeLegacyWindowsPreferences(settings: JsonObject): JsonObject | undefined {
-  if (settings.version !== 1) return undefined;
-  const fixedThemeId = typeof settings.fixedThemeId === "string" ? settings.fixedThemeId : "mono-dark";
-  const customThemes = Array.isArray(settings.customThemes) ? settings.customThemes : [];
-  const activeTheme = [...builtInThemes, ...customThemes]
-    .find((theme) => theme && typeof theme === "object" && "id" in theme && theme.id === fixedThemeId);
-  return {
-    theme: activeTheme && "variant" in activeTheme && activeTheme.variant === "light" ? "paper" : "graphite",
-    appearanceMode: settings.mode === "system" ? "system" : "fixed",
-    fixedThemeId,
-    systemLightThemeId: settings.systemLightThemeId,
-    systemDarkThemeId: settings.systemDarkThemeId,
-    customThemes,
-    uiFontFamily: settings.uiFontFamily,
-    codeFontFamily: settings.codeFontFamily,
-    uiFontSize: settings.uiFontSize,
-    terminalFontSize: settings.terminalFontSize,
-    sidebarWidth: settings.sidebarExpandedWidth,
-    showPaneActions: settings.showPaneActions,
-    showProjectPaths: settings.showProjectPaths,
-    showRecentActivity: settings.showRecentActivity,
-    showAgentRail: settings.showAgentRail,
-  };
-}
-
-function resolvedTheme(preferences: UiPreferences, systemUsesLight: boolean) {
-  const themes = [...builtInThemes, ...preferences.customThemes];
-  const id = preferences.appearanceMode === "system"
-    ? systemUsesLight ? preferences.systemLightThemeId : preferences.systemDarkThemeId
-    : preferences.fixedThemeId;
-  const requiredVariant = preferences.appearanceMode === "system" ? systemUsesLight ? "light" : "dark" : undefined;
-  return themes.find((theme) => theme.id === id && (!requiredVariant || theme.variant === requiredVariant))
-    ?? builtInThemes.find((theme) => theme.id === (requiredVariant === "light" ? "mono-light" : "mono-dark"))!;
 }

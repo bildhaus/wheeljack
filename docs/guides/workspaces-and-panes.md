@@ -44,6 +44,16 @@ The command palette lists current bindings. Defaults include
 focus and resize, and `Ctrl/Cmd+Shift+Enter` for pane zoom. All bindings are
 customizable in **Settings → Shortcuts**.
 
+## Work in a terminal
+
+- **Find:** `Ctrl/Cmd+Shift+F` searches the focused terminal's scrollback and live
+  screen. `Enter` moves to the previous match, `Shift+Enter` to the next, and
+  `Escape` closes find. Search is case-insensitive and matches within one line.
+- **Open links:** `Ctrl/Cmd`-click an `http` or `https` URL to open it in your
+  browser.
+- **Select:** drag to select, double-click for a word, triple-click for a line.
+  A selection stays on its text while you scroll.
+
 ## Session recovery
 
 The Rust core owns PTYs, transcripts, and durable canvas state. A WebView reload

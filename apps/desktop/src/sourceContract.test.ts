@@ -43,6 +43,7 @@ import {
   parseOpsSteeringDirective,
   paneDropPosition,
   parseProjectDocumentProposal,
+  preferencesFromSettings,
   renderKanban,
   recoverOpsVerificationRuns,
   resolveAgentCwd,
@@ -1174,7 +1175,14 @@ test("persists sidebar visibility while tolerating legacy disclosure preferences
   expect(appSource).toContain("const sidebarIsCollapsed = preferences.sidebarCollapsed || compactWindow");
   expect(appSource).toContain("updatePreferences({ sidebarCollapsed })");
   expect(appSource).not.toContain("expandedProjectIds={preferences.expandedProjectIds}");
-  expect(appSource).toContain("const expandedProjectIds = Array.isArray(source.expandedProjectIds)");
+  // Legacy disclosure preferences are tolerated, deduplicated, and stripped of junk.
+  // This moved to uiPreferences.ts with preferencesFromSettings, so it is behavioural.
+  expect(preferencesFromSettings({
+    desktopUiPreferences: { expandedProjectIds: ["project-a", 7, "project-a", "project-b"] },
+  }).expandedProjectIds).toEqual(["project-a", "project-b"]);
+  expect(preferencesFromSettings({
+    desktopUiPreferences: { expandedProjectIds: "project-a" },
+  }).expandedProjectIds).toEqual([]);
 });
 
 test("only offers a real attached terminal and never renders structured protocol text as one", () => {

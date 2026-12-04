@@ -38,6 +38,7 @@ theme import does not give wheeljack control over VS Code or its extensions.
 | Focus adjacent pane | `Alt+Arrow key` |
 | Resize adjacent pane | `Alt+Shift+Arrow key` |
 | Stop agent turn | `Ctrl/Cmd+Escape` |
+| Find in terminal | `Ctrl/Cmd+Shift+F` |
 
 The command palette always displays the active binding. Shortcut recording
 rejects conflicts instead of assigning one key sequence to two actions.

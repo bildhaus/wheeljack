@@ -970,8 +970,6 @@ export interface PaneRuntime {
   status: string;
   intent?: AgentSessionIntent;
   promptDeliveries?: PromptDelivery[];
-  frame?: TerminalFrame;
-  frameReceivedAt?: number;
   transcript: string;
   structuredLines: string[];
   messages: AgentMessage[];
@@ -980,6 +978,22 @@ export interface PaneRuntime {
   historyBeforeSeq?: number;
   historyHasMore?: boolean;
   historyLoading?: boolean;
+}
+
+export interface TerminalSearchMatch {
+  /** Absolute scrollback line; 0 is the oldest retained line. */
+  line: number;
+  startCol: number;
+  /** Inclusive. */
+  endCol: number;
+}
+
+export interface TerminalSearchResult {
+  sessionId: string;
+  matches: TerminalSearchMatch[];
+  truncated: boolean;
+  scrollbackLineCount: number;
+  rows: number;
 }
 
 export type SplitAxis = "columns" | "rows";

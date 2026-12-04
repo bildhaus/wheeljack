@@ -374,6 +374,93 @@ pub(crate) fn verify_update_signature(update_path: &Path) -> Result<String> {
     }
 }
 
+/// Who signed a build: the platform trust verdict plus, on macOS, the Developer
+/// ID team that owns the signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuildSigner {
+    /// `valid`, `unsigned`, or `not_applicable`.
+    pub(crate) status: String,
+    pub(crate) team: Option<String>,
+}
+
+/// Reads the signer of an installed build or a downloaded update. A build whose
+/// signature cannot be validated counts as unsigned rather than as an error, so
+/// an unsigned development build can still be inspected.
+pub(crate) fn build_signer(path: &Path) -> BuildSigner {
+    let status = verify_update_signature(path).unwrap_or_else(|_| "unsigned".to_string());
+    let team = if status == "valid" {
+        macos_team_identifier(path)
+    } else {
+        None
+    };
+    BuildSigner { status, team }
+}
+
+/// Requires an update to come from the publisher of the running build.
+///
+/// Platform trust alone accepts any Developer ID or any trusted Authenticode
+/// certificate, so whoever can replace a release asset could ship their own
+/// validly signed build. Pinning to the installed build's signer closes that:
+/// a signed install only accepts updates signed the same way, and on macOS by
+/// the same team. Unsigned installs (development and unsigned portable builds)
+/// have no publisher to pin and keep the checksum-only behaviour.
+pub(crate) fn enforce_update_publisher(current: &BuildSigner, update: &BuildSigner) -> Result<()> {
+    if current.status != "valid" {
+        return Ok(());
+    }
+    if update.status != "valid" {
+        bail!("This wheeljack build is signed, so it will not install an unsigned update.");
+    }
+    if let Some(team) = current.team.as_deref() {
+        if update.team.as_deref() != Some(team) {
+            bail!(
+                "Downloaded update is signed by a different developer team ({}) than this build ({team}).",
+                update.team.as_deref().unwrap_or("none")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The `.app` bundle that contains `executable`, when it runs from one.
+pub(crate) fn enclosing_app_bundle(executable: &Path) -> Option<PathBuf> {
+    executable
+        .ancestors()
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+        })
+        .map(Path::to_path_buf)
+}
+
+/// Extracts `TeamIdentifier` from `codesign -dv` output. Ad-hoc signatures report
+/// `not set`, which is no team.
+pub(crate) fn parse_codesign_team_identifier(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("TeamIdentifier="))
+        .map(str::trim)
+        .filter(|team| !team.is_empty() && *team != "not set")
+        .map(ToString::to_string)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_team_identifier(path: &Path) -> Option<String> {
+    let output = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=2"])
+        .arg(path)
+        .output()
+        .ok()?;
+    // codesign writes the description to stderr.
+    parse_codesign_team_identifier(&String::from_utf8_lossy(&output.stderr))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_team_identifier(path: &Path) -> Option<String> {
+    let _ = path;
+    None
+}
+
 #[cfg(windows)]
 fn verify_windows_authenticode(update_path: &Path) -> Result<String> {
     use std::os::windows::ffi::OsStrExt;

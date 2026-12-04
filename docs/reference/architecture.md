@@ -31,7 +31,8 @@ await callCore("core_handshake", { supportedVersions: [2, 1] });
 ```
 
 `events` is a Tauri `Channel<CoreEventEnvelope>`. One channel carries every push
-notification for the lifetime of the WebView. `core_connect` returns:
+notification for the lifetime of the WebView. The host writes each envelope to the
+channel as already-serialized JSON, so an event is encoded once on its way out. `core_connect` returns:
 
 ```ts
 interface CoreConnection {
@@ -77,6 +78,10 @@ Response shape (`CoreResponse`):
 }
 ```
 
+The host runs each call on Tauri's blocking pool. Core commands do synchronous SQLite,
+Git, and process work, and must not occupy the async runtime that also services the
+event channel.
+
 `callCore` throws `CoreCommandError` carrying `code` and `message` when `ok` is false, so
 callers get a typed failure rather than a sentinel. Serialization failure in the core
 still returns well-formed JSON with `ok: false` — the transport never emits garbage.
@@ -117,10 +122,17 @@ Event names currently emitted:
 | Event | Meaning |
 | --- | --- |
 | `core:ready` | core finished startup, including any database migration |
-| `pty:data` | terminal output for a session |
+| `pty:data` | a session produced output; carries `sessionId` and `seq` only, never the bytes |
+| `terminal:frame` | a `TerminalFrame` for a session: full rows, or only the rows that changed |
 | `pty:exit` | a session ended; `payload.transient` distinguishes an attached-terminal detach from a process exit |
 | `agent:control` | an agent requested an autonomous action needing policy evaluation |
 | `updater:progress` | download progress |
+
+`terminal:frame` is the hot path, at up to one frame per session every 17 ms. The core
+serializes the frame once and hands the JSON to `EventSink::emit_json`, which the host
+splices into the envelope without parsing it again. `pty:data` is only a "there is new
+output" signal for history views; raw PTY bytes stay in the core, which feeds the
+emulator first and writes the transcript on a separate writer thread.
 
 `sequence` is load-bearing. Structured agent parsing is debounced and asynchronous, so
 the shell compares `protocolSequence` before applying a parse result and drops anything
@@ -147,6 +159,8 @@ Shell ownership is split along runtime boundaries rather than concentrated entir
 | --- | --- |
 | `state/workspaceStore.ts` | projects, canvases, nodes, layout, and focused pane |
 | `state/runtimesStore.ts` | live terminal and structured-agent runtimes |
+| `state/terminalFrames.ts` | each pane's accumulated terminal screen, outside React |
+| `state/paneCommands.ts` | one-shot shell-to-pane commands such as "open find" |
 | `state/opsStore.ts` | current Plan/Ops document state |
 | `WorkspaceRuntimeSurface.tsx` | split layout, panes, and terminal/chat presentation; lazy-loaded by `App.tsx` |
 | `SettingsSurface.tsx`, `OpsSurface.tsx` | lazy-loaded settings and Plan/Run surfaces |
@@ -155,6 +169,12 @@ Shell ownership is split along runtime boundaries rather than concentrated entir
 
 The extraction is deliberately incremental: `App.tsx` is still the shell coordinator,
 but it no longer owns duplicate React state for workspace, runtime, or Ops data.
+
+**Terminal frames stay out of React.** A frame is applied to the pane's screen in
+`state/terminalFrames.ts` and delivered straight to the mounted `TerminalSurface`, which
+paints it. Frames never write to `runtimesStore`: doing so re-rendered the whole shell per
+frame, and because frames are row deltas, any update React batched away left stale rows
+on screen. A frame touches the runtime store only when it changes a pane's status.
 
 **Agent chat boundary.** Agent transcript rendering and composer-local state live in
 `src/AgentChat.tsx`; model discovery and caching live in `src/agentModels.ts`. `Pane`
@@ -198,7 +218,10 @@ reimplemented inside a component:
 | `attention.ts` | inbox / pending-interaction derivation |
 | `splitTree.ts` | recursive pane split tree |
 | `agentFileMentions.ts` | `@`-mention parsing in the composer |
-| `terminalFrame.ts` | terminal cell buffer and frame application |
+| `terminalFrame.ts` | terminal cell buffer, frame application, palette, word and URL lookup |
+| `agentSettings.ts` | agent profiles, launch arguments, and autonomy policy from saved settings |
+| `agentProposals.ts` | parsers for the structured proposals agents emit in replies |
+| `uiPreferences.ts` | preference normalisation and theme resolution |
 | `shortcuts.ts`, `theme.ts`, `themeImport.ts` | bindings and theming |
 
 ## Terminal rendering
@@ -209,6 +232,21 @@ owns selection, IME composition, and key encoding. The canvas is `aria-hidden` w
 focusable textarea mirror alongside it, and the host element carries
 `role="application"` with `aria-label="Terminal session"`.
 
+Painting is imperative. The surface subscribes to its pane's screen, repaints only the
+rows a delta frame names, and coalesces bursts to one paint per animation frame. Theme
+colours are resolved once per theme change rather than per cell. The screen-reader text
+mirror and the `data-*` attributes the smoke harness reads are updated on a 120 ms
+throttle, not per frame.
+
+Selections and find marks are addressed by absolute scrollback line (0 is the oldest
+retained line), so they stay attached to their text while the viewport scrolls.
+Scrollback search runs in the core (`terminal_search`) against the emulator grid, one grid
+row at a time; text that soft-wraps across two rows is not matched as one string.
+
+Child processes are told what they are running in: `TERM=xterm-256color` (not on
+Windows), `COLORTERM=truecolor`, `TERM_PROGRAM=wheeljack`, and `TERM_PROGRAM_VERSION`.
+An adapter's own environment overrides these.
+
 ## Testing
 
 | Suite | What it covers |
@@ -216,6 +254,7 @@ focusable textarea mirror alongside it, and the host element carries
 | `src/*.test.ts` | pure logic modules |
 | `src/*.test.tsx` | rendered behaviour via `@testing-library/react` under jsdom |
 | `src/sourceContract.test.ts` | invariants with no runtime surface, asserted against raw source text |
+| `src/coreCommandContract.test.ts` | every `callCore("…")` command the shell uses exists in `Core::dispatch` |
 
 `sourceContract.test.ts` is a lint, not a behaviour suite. It pins file layout as well as
 behaviour, so a rename or an extraction fails it while behaviour is unchanged. Do not add

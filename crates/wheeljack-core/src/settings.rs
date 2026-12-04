@@ -100,6 +100,8 @@ pub(crate) fn sanitize_setting_value(key: &str, value: &Value) -> Option<Value> 
             .map(|adapter_id| json!(adapter_id)),
         "agentProfiles" => sanitize_agent_profiles(value),
         "agentAutonomyPolicy" => sanitize_agent_autonomy_policy(value),
+        // Set once the user has confirmed a profile migrated to allow-all autonomy.
+        "agentAutonomyReviewed" => value.as_bool().map(|reviewed| json!(reviewed)),
         "usageBillingOverrides" => sanitize_usage_billing_overrides(value),
         "desktopUiPreferences" => sanitize_desktop_ui_preferences(value),
         "workspaceBackground" => Some(sanitize_workspace_background(value)),
@@ -526,6 +528,18 @@ mod desktop_ui_tests {
 
         assert_eq!(value["utilityPanelWidth"], 420);
         assert_eq!(value["utilityPanelTab"], "history");
+    }
+
+    #[test]
+    fn agent_autonomy_review_flag_accepts_only_booleans() {
+        assert_eq!(
+            sanitize_setting_value("agentAutonomyReviewed", &json!(true)),
+            Some(json!(true))
+        );
+        assert_eq!(
+            sanitize_setting_value("agentAutonomyReviewed", &json!("yes")),
+            None
+        );
     }
 
     #[test]
