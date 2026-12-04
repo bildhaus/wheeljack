@@ -10,7 +10,7 @@ function stringValue(value: JsonObject, key: string): string | undefined {
   return typeof value[key] === "string" ? value[key] as string : undefined;
 }
 
-function sameUrl(left: string, right?: string): boolean {
+function sameUrl(left: string, right?: string | null): boolean {
   if (!right) return false;
   try { return new URL(left).href === new URL(right).href; } catch { return false; }
 }

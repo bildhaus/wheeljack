@@ -981,8 +981,8 @@ test("separates activity and searchable session recall", () => {
   expect(panelSource).toContain("submittedSessionQuery");
   expect(panelSource).toContain('aria-label="Search session transcripts"');
   expect(panelSource).toContain("data-session-id={sessionId}");
-  expect(appSource).toContain('callCore<SessionSearchResult[]>("session_search"');
-  expect(appSource).toContain('callCore<SessionTranscriptPage>("session_transcript_page"');
+  expect(appSource).toContain('callCore("session_search"');
+  expect(appSource).toContain('callCore("session_transcript_page"');
   expect(appSource).toContain('callCore("session_clear_transcripts"');
   expect(appSource).toContain("if (isLiveSessionStatus(item.status))");
   expect(paritySource).toContain("export function TranscriptDrawerSurface");
@@ -1192,7 +1192,7 @@ test("only offers a real attached terminal and never renders structured protocol
   expect(supportsAttachedTerminal({
     structured: true,
     protocol: "custom",
-    capabilities: { cancel: false, interact: false, resume: false, attachedTerminal: true },
+    capabilities: { cancel: false, interact: false, resume: false, attachedTerminal: true, imageInput: false, steer: false },
   })).toBe(true);
   const paneSource = workspaceRuntimeSource.slice(workspaceRuntimeSource.indexOf("function Pane({"), workspaceRuntimeSource.indexOf("function DataPane"));
   expect(paneSource).toContain("chatView || !runtime.terminalSessionId");

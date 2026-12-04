@@ -335,7 +335,7 @@ export function UsageSurface({
                 );
               })}
             </div>
-            {dashboard.nextCursor && <footer className="wj-usage-load-more"><Button variant="outline" size="sm" disabled={busy} onClick={() => void load(dashboard.nextCursor)}>Load more</Button></footer>}
+            {dashboard.nextCursor && <footer className="wj-usage-load-more"><Button variant="outline" size="sm" disabled={busy} onClick={() => void load(dashboard.nextCursor ?? undefined)}>Load more</Button></footer>}
           </section>
         </>}
 

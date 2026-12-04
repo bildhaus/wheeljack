@@ -31,6 +31,7 @@ struct UsageSessionMeta {
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageAmounts {
     cost_nano_usd: i64,
@@ -67,6 +68,7 @@ impl UsageAmounts {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageBreakdown {
     key: String,
@@ -75,6 +77,7 @@ pub(crate) struct UsageBreakdown {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageDailyPoint {
     day: String,
@@ -82,6 +85,7 @@ pub(crate) struct UsageDailyPoint {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageSessionRow {
     session_id: String,
@@ -100,6 +104,7 @@ pub(crate) struct UsageSessionRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsagePendingProfile {
     adapter_id: String,
@@ -108,6 +113,7 @@ pub(crate) struct UsagePendingProfile {
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageCoverage {
     unpriced_records: u64,
@@ -119,6 +125,7 @@ pub(crate) struct UsageCoverage {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageFilterOption {
     key: String,
@@ -126,6 +133,7 @@ pub(crate) struct UsageFilterOption {
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageFilterOptions {
     adapters: Vec<UsageFilterOption>,
@@ -135,6 +143,7 @@ pub(crate) struct UsageFilterOptions {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageDashboard {
     totals: UsageAmounts,
@@ -149,8 +158,9 @@ pub(crate) struct UsageDashboard {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct UsageDashboardRequest {
+pub(crate) struct UsageDashboardRequest {
     from: Option<String>,
     to: Option<String>,
     project_id: Option<String>,

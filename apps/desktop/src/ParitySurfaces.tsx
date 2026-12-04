@@ -1394,7 +1394,7 @@ export function Empty({ title, detail, action, icon = <Inbox />, compact = false
   return <div className={`wj-empty${compact ? " compact" : ""}`}><span className="wj-empty-icon" aria-hidden>{icon}</span><strong>{title}</strong><p>{detail}</p>{action}</div>;
 }
 
-export function formatTime(value?: string): string {
+export function formatTime(value?: string | null): string {
   if (!value) return "Unknown time";
   const date = new Date(value);
   return Number.isNaN(date.valueOf()) ? value : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });

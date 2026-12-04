@@ -4,6 +4,7 @@ const PENDING_LEASE_SECONDS: i64 = 45;
 const CLAIMED_LEASE_SECONDS: i64 = 120;
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OpsStateRecord {
     pub(crate) canvas_id: String,
@@ -14,6 +15,7 @@ pub(crate) struct OpsStateRecord {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectOpsStateRecord {
     pub(crate) project_id: String,
@@ -23,6 +25,7 @@ pub(crate) struct ProjectOpsStateRecord {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OpsSchedulerConfig {
     pub(crate) project_id: String,
@@ -35,6 +38,7 @@ pub(crate) struct OpsSchedulerConfig {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OpsTaskLease {
     pub(crate) id: String,

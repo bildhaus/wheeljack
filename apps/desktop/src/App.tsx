@@ -103,6 +103,7 @@ import {
   mergeProjectDocuments,
   mergeConcurrentOpsState,
   mergeProjectSpecificationDocuments,
+  parseOpsRunProgress,
   parseOpsState,
   recoverOpsVerificationRuns,
   renderKanban,
@@ -251,8 +252,8 @@ import type {
   RouteExecuteResult,
   RoutePreview,
   Session,
+  SessionHistoryItem,
   SessionSearchResult,
-  SessionTranscriptPage,
   SplitNode,
   TerminalFrame,
   UiPreferences,
@@ -301,6 +302,11 @@ import { message, numberValue, stringValue } from "./values";
 export * from "./agentProposals";
 export * from "./agentSettings";
 export * from "./uiPreferences";
+
+/** Session history rows. The core stores intent as text; the shell knows its two values. */
+function listSessions(limit: number): Promise<SessionHistoryItem[]> {
+  return callCore("session_list", { limit }).then((rows) => rows as SessionHistoryItem[]);
+}
 
 interface GateMetrics {
   events: number;
@@ -780,7 +786,7 @@ export function App() {
         [...document.querySelectorAll('[aria-label="Terminal output"]')].some((node) =>
           node.textContent?.includes("WHEELJACK_NATIVE_UI_SMOKE")),
       );
-      const recoveredSessions = await callCore<Session[]>("session_list", { limit: 10 }).catch(() => []);
+      const recoveredSessions = await listSessions(10).catch(() => []);
       const recoveredCount = recoveredSessions.filter((session) => session.status === "disconnected").length;
       setSurface("settings");
       const settingsReady = await waitForUi(() =>
@@ -1130,14 +1136,14 @@ export function App() {
         if (sessionId && historyTranscriptRef.current?.sessionId === sessionId) {
           window.clearTimeout(verificationOutputTimerRef.current);
           verificationOutputTimerRef.current = window.setTimeout(() => {
-            void callCore<SessionTranscriptPage>("session_transcript_page", { sessionId, visible: true, limit: 500 }).then((transcript) => {
+            void callCore("session_transcript_page", { sessionId, visible: true, limit: 500 }).then((transcript) => {
               setHistoryTranscript((current) => current?.sessionId === sessionId
                 ? {
                     ...current,
                     text: transcript.text,
                     chunkCount: transcript.chunkCount,
                     totalChunkCount: transcript.totalChunkCount,
-                    beforeSeq: transcript.startSeq,
+                    beforeSeq: transcript.startSeq ?? undefined,
                     hasMore: transcript.hasMore,
                   }
                 : current);
@@ -1264,7 +1270,7 @@ export function App() {
           callCore<CoreStatus>("core_status", {}),
           callCore<Project[]>("project_list", {}),
           callCore<Adapter[]>("adapter_detect", {}),
-          callCore<Session[]>("session_list", { limit: 100 }),
+          listSessions(100),
           callCore<ActivityEvent[]>("activity_list", { limit: 100 }),
           callCore<JsonObject>("settings_export", {}),
           legacyWindowsUiPreferences(),
@@ -1459,7 +1465,7 @@ export function App() {
         degraded.push(`layout: ${message(cause)}`);
         return null;
       }),
-      callCore<Session[]>("session_list", { limit: 100 }).catch((cause) => {
+      listSessions(100).catch((cause) => {
         degraded.push(`recent sessions: ${message(cause)}`);
         return [];
       }),
@@ -1559,14 +1565,14 @@ export function App() {
   const refreshProjectData = async (nextProject = project) => {
     const [nextActivity, nextSessions] = await Promise.all([
       callCore<ActivityEvent[]>("activity_list", { limit: 100 }),
-      callCore<Session[]>("session_list", { limit: 100 }),
+      listSessions(100),
     ]);
     setActivity(nextActivity);
     setSessions(nextSessions);
     if (!nextProject) return;
     const [nextGit, nextDiff] = await Promise.all([
-      callCore<GitStatus>("git_status", { path: nextProject.path, includeWorktrees: false }),
-      callCore<GitDiff>("git_diff", { path: nextProject.path }),
+      callCore("git_status", { path: nextProject.path, includeWorktrees: false }),
+      callCore("git_diff", { path: nextProject.path }),
     ]);
     setGit(nextGit);
     setGitDiff(nextDiff);
@@ -1575,8 +1581,8 @@ export function App() {
   const refreshProjectWorktrees = async (nextProject = projectRef.current) => {
     if (!nextProject) return;
     const [nextGit, nextDiff] = await Promise.all([
-      callCore<GitStatus>("git_status", { path: nextProject.path, includeWorktrees: true }),
-      callCore<GitDiff>("git_diff", { path: nextProject.path }),
+      callCore("git_status", { path: nextProject.path, includeWorktrees: true }),
+      callCore("git_diff", { path: nextProject.path }),
     ]);
     if (projectRef.current?.id !== nextProject.id) return;
     setGit(nextGit);
@@ -1668,17 +1674,17 @@ export function App() {
           let historyHasMore = false;
           const persistedTranscript = nodeTranscript(node.data);
           if (historySessionId) {
-            const loaded = await callCore<SessionTranscriptPage>("session_transcript_page", {
+            const loaded = await callCore("session_transcript_page", {
               sessionId: historySessionId,
               visible: !structured,
               limit: 500,
             }).catch(() => undefined);
             transcript = loaded?.text || persistedTranscript;
-            historyBeforeSeq = loaded?.startSeq;
-            historyEndSeq = loaded?.endSeq;
+            historyBeforeSeq = loaded?.startSeq ?? undefined;
+            historyEndSeq = loaded?.endSeq ?? undefined;
             historyHasMore = loaded?.hasMore ?? false;
             if (!structured) {
-              frame = await callCore<TerminalFrame>("terminal_viewport", {
+              frame = await callCore("terminal_viewport", {
                 sessionId: historySessionId,
                 displayOffset: 0,
               }).catch(() => undefined);
@@ -1711,8 +1717,8 @@ export function App() {
               protocol,
               capabilities: agentRuntimeCapabilities(node.data.runtimeCapabilities),
               runtimeInstanceId: stringValue(node.data, "runtimeInstanceId") ?? sessionId,
-              startedAt: authoritativeSession?.startedAt ?? session?.startedAt,
-              endedAt: authoritativeSession?.endedAt ?? session?.endedAt,
+              startedAt: authoritativeSession?.startedAt ?? session?.startedAt ?? undefined,
+              endedAt: authoritativeSession?.endedAt ?? session?.endedAt ?? undefined,
               protocolSequence: historyEndSeq ?? structuredLines.length,
               status: hydratedRuntimeStatus(
                 structured,
@@ -2300,8 +2306,8 @@ export function App() {
         protocol: session.protocol ?? adapter?.streaming?.preferred?.protocol,
         capabilities: session.capabilities,
         runtimeInstanceId: session.runtimeInstanceId ?? session.id,
-        startedAt: session.startedAt,
-        endedAt: session.endedAt,
+        startedAt: session.startedAt ?? undefined,
+        endedAt: session.endedAt ?? undefined,
         protocolSequence: 0,
         status: initialPrompt.trim() ? "running" : "ready",
         intent: session.intent ?? intent,
@@ -2346,7 +2352,7 @@ export function App() {
       void (async () => {
         for (let attempt = 0; attempt < 20; attempt++) {
           if (attempt) await new Promise<void>((resolve) => window.setTimeout(resolve, 50));
-          const recovered = await callCore<SessionTranscriptPage>("session_transcript_page", {
+          const recovered = await callCore("session_transcript_page", {
             sessionId: runtime.sessionId,
             limit: 500,
           }).catch(() => undefined);
@@ -2357,7 +2363,7 @@ export function App() {
             transcript: recovered!.text,
             structuredLines: lines,
             protocolSequence: recovered?.endSeq ?? lines.length,
-            historyBeforeSeq: recovered?.startSeq,
+            historyBeforeSeq: recovered?.startSeq ?? undefined,
             historyHasMore: recovered?.hasMore ?? false,
           };
           setRuntimes((current) => current[nodeId]?.sessionId === runtime.sessionId ? ({
@@ -2367,7 +2373,7 @@ export function App() {
               transcript: recovered!.text,
               structuredLines: lines,
               protocolSequence: recovered?.endSeq ?? lines.length,
-              historyBeforeSeq: recovered?.startSeq,
+              historyBeforeSeq: recovered?.startSeq ?? undefined,
               historyHasMore: recovered?.hasMore ?? false,
             },
           }) : current);
@@ -2643,7 +2649,7 @@ export function App() {
         return next;
       });
       if (runtime?.sessionId) {
-        const nextSessions = await callCore<Session[]>("session_list", { limit: 100 }).catch(() => undefined);
+        const nextSessions = await listSessions(100).catch(() => undefined);
         if (nextSessions) setSessions(nextSessions);
       }
       applyLayout(nextRoot, nextFocus);
@@ -2682,7 +2688,7 @@ export function App() {
     const sessionId = runtime.terminalSessionId ?? (!runtime.structured ? runtime.sessionId : undefined);
     if (!sessionId) return;
     try {
-      const frame = await callCore<TerminalFrame>("terminal_viewport", {
+      const frame = await callCore("terminal_viewport", {
         sessionId,
         displayOffset,
       });
@@ -2973,7 +2979,7 @@ export function App() {
     const sessionId = runtime.sessionId || runtime.historySessionId;
     if (!sessionId) return;
     try {
-      const transcript = await callCore<SessionTranscriptPage>("session_transcript_page", { sessionId, limit: 500 });
+      const transcript = await callCore("session_transcript_page", { sessionId, limit: 500 });
       const text = `Recovered transcript\n\n${transcript.text}`;
       setRuntimes((current) => ({
         ...current,
@@ -2997,7 +3003,7 @@ export function App() {
       [runtime.nodeId]: { ...current[runtime.nodeId], historyLoading: true },
     }));
     try {
-      const page = await callCore<SessionTranscriptPage>("session_transcript_page", {
+      const page = await callCore("session_transcript_page", {
         sessionId: runtime.historySessionId,
         beforeSeq: runtime.historyBeforeSeq,
         limit: 500,
@@ -3024,7 +3030,7 @@ export function App() {
           transcript,
           structuredLines: lines,
           messages,
-          historyBeforeSeq: page.startSeq,
+          historyBeforeSeq: page.startSeq ?? undefined,
           historyHasMore: page.hasMore,
           historyLoading: false,
         },
@@ -3042,7 +3048,7 @@ export function App() {
     const sessionId = runtime.sessionId || runtime.historySessionId;
     if (!sessionId) return;
     try {
-      const transcript = await callCore<SessionTranscriptPage>("session_transcript_page", { sessionId, limit: 50 });
+      const transcript = await callCore("session_transcript_page", { sessionId, limit: 50 });
       const summary = transcript.text.trim().split(/\r?\n/).filter(Boolean).slice(-3).join("\n") || "No transcript output yet.";
       setRuntimes((current) => ({
         ...current,
@@ -3162,8 +3168,8 @@ export function App() {
           ...current[runtime.nodeId],
           sessionId: spawned!.id,
           historySessionId: spawned!.id,
-          startedAt: spawned!.startedAt,
-          endedAt: spawned!.endedAt,
+          startedAt: spawned!.startedAt ?? undefined,
+          endedAt: spawned!.endedAt ?? undefined,
           protocol: spawned!.protocol ?? runtime.protocol,
           capabilities: spawned!.capabilities,
           runtimeInstanceId: spawned!.runtimeInstanceId ?? spawned!.id,
@@ -3544,7 +3550,7 @@ export function App() {
     }
     setSessionSearchBusy(true);
     try {
-      const results = await callCore<SessionSearchResult[]>("session_search", { query: query.trim() });
+      const results = await callCore("session_search", { query: query.trim() });
       if (sessionSearchVersionRef.current === version) setSessionSearchResults(results);
     } catch (cause) {
       if (sessionSearchVersionRef.current === version) setError(`Could not search sessions: ${message(cause)}`);
@@ -3564,7 +3570,7 @@ export function App() {
       return;
     }
     try {
-      const transcript = await callCore<SessionTranscriptPage>("session_transcript_page", {
+      const transcript = await callCore("session_transcript_page", {
         sessionId,
         visible: item.adapterId === "generic-shell",
         limit: 500,
@@ -3579,7 +3585,7 @@ export function App() {
         text: transcript.text,
         chunkCount: transcript.chunkCount,
         totalChunkCount: transcript.totalChunkCount,
-        beforeSeq: transcript.startSeq,
+        beforeSeq: transcript.startSeq ?? undefined,
         hasMore: transcript.hasMore,
         visible: item.adapterId === "generic-shell",
       });
@@ -3595,7 +3601,7 @@ export function App() {
       ? { ...value, loadingOlder: true }
       : value);
     try {
-      const page = await callCore<SessionTranscriptPage>("session_transcript_page", {
+      const page = await callCore("session_transcript_page", {
         sessionId: current.sessionId,
         beforeSeq: current.beforeSeq,
         visible: current.visible,
@@ -3607,7 +3613,7 @@ export function App() {
             text: `${page.text}${value.text}`,
             chunkCount: value.chunkCount + page.chunkCount,
             totalChunkCount: page.totalChunkCount,
-            beforeSeq: page.startSeq,
+            beforeSeq: page.startSeq ?? undefined,
             hasMore: page.hasMore,
             loadingOlder: false,
           }
@@ -3710,7 +3716,7 @@ export function App() {
 
   const clearSessionTranscripts = async () => {
     await callCore("session_clear_transcripts", {});
-    const nextSessions = await callCore<Session[]>("session_list", { limit: 100 });
+    const nextSessions = await listSessions(100);
     setSessions(nextSessions);
     setSessionSearchResults([]);
     setHistoryTranscript(undefined);
@@ -4182,7 +4188,7 @@ export function App() {
       throw new Error(`The task worktree was removed on ${task.taskLane.closedAt}. Create a new task or recover branch ${task.taskLane.branch} manually.`);
     }
     if (task.taskLane) {
-      const status = await callCore<GitStatus>("git_status", {
+      const status = await callCore("git_status", {
         path: project.path,
         includeWorktrees: true,
       });
@@ -4195,7 +4201,7 @@ export function App() {
       if (!canonicalCwd || !workspacePathsEqual(task.taskLane.cwd, canonicalCwd)) {
         throw new Error(`Task lane working directory does not match its registered project-relative path: ${task.taskLane.cwd}`);
       }
-      const cwdStatus = await callCore<GitStatus>("git_status", {
+      const cwdStatus = await callCore("git_status", {
         path: canonicalCwd,
         includeWorktrees: false,
       });
@@ -4204,7 +4210,7 @@ export function App() {
       }
       return { cwd: canonicalCwd, worktreePath: registered.path, sharedNonGit: false };
     }
-    const status = await callCore<GitStatus>("git_status", {
+    const status = await callCore("git_status", {
       path: project.path,
       includeWorktrees: false,
     });
@@ -5653,7 +5659,7 @@ export function App() {
           workspacePathsEqual(worktree.path, card.taskLane!.worktreePath));
         const pathExists = removed || registered
           ? true
-          : (await callCore<GitStatus>("git_status", {
+          : (await callCore("git_status", {
               path: card.taskLane.worktreePath,
               includeWorktrees: false,
             })).pathExists;
@@ -5729,7 +5735,7 @@ export function App() {
     if (!candidate?.taskLane?.cleanup) return;
     taskLaneCleanupIdsRef.current.add(candidate.id);
     void (async () => {
-      const status = await callCore<GitStatus>("git_status", { path: activeProject.path, includeWorktrees: true });
+      const status = await callCore("git_status", { path: activeProject.path, includeWorktrees: true });
       if (projectRef.current?.id !== activeProject.id) return;
       setGit(status);
       const latest = opsStateRef.current.cards.find((card) => card.id === candidate.id);
@@ -6218,8 +6224,8 @@ export function App() {
     void (currentCard.taskLane
       ? fetchOpsTaskReview(currentCard).then((result) => showTaskReviewEvidence(currentCard, result))
       : Promise.all([
-          callCore<GitStatus>("git_status", { path: project.path, includeWorktrees: false }),
-          callCore<GitDiff>("git_diff", { path: project.path }),
+          callCore("git_status", { path: project.path, includeWorktrees: false }),
+          callCore("git_diff", { path: project.path }),
         ]).then(([status, diff]) => {
           setReviewEvidence({
             scope: "shared",
@@ -6497,7 +6503,7 @@ export function App() {
         lease = null;
         return;
       }
-      started = await startAgentForOpsTask(card, opsActionPrompt(card, "assign"), "worker", lease.id, lease.adapterId);
+      started = await startAgentForOpsTask(card, opsActionPrompt(card, "assign"), "worker", lease.id, lease.adapterId ?? undefined);
       if (!started) throw new Error("The scheduled task could not start with the configured adapter.");
       await callCore("ops_scheduler_heartbeat", {
         leaseId: lease.id,
@@ -6726,7 +6732,7 @@ export function App() {
       adapterId: control.adapterId,
       files: control.files,
     });
-    const recordResult = async (success: boolean, resultMessage: string, targetNodeId?: string, childNodeId?: string) => {
+    const recordResult = async (success: boolean, resultMessage: string, targetNodeId?: string | null, childNodeId?: string) => {
       await callCore("agent_control_result", {
         requestId: control.id,
         sourceSessionId: sourceRuntime.sessionId,
@@ -8164,8 +8170,8 @@ async function createShell(
         historySessionId: session.id,
         adapterId: "generic-shell",
         structured: false,
-        startedAt: session.startedAt,
-        endedAt: session.endedAt,
+        startedAt: session.startedAt ?? undefined,
+        endedAt: session.endedAt ?? undefined,
         status: "running",
         transcript: "",
         structuredLines: [],
@@ -8479,7 +8485,7 @@ export function applyCoordinationEvents(
         constraints: card.constraints?.trim() || (contractApplies ? contractProposal.constraints : ""),
         verificationCommand: card.verificationCommand?.trim() || (contractApplies ? contractProposal.verificationCommand : ""),
         verificationRun: contractApplies ? undefined : card.verificationRun,
-        runProgress: event.progress ?? card.runProgress,
+        runProgress: parseOpsRunProgress(event.progress) ?? card.runProgress,
         approvalAttempt: undefined,
         report,
         reconciliation,

@@ -3,6 +3,7 @@ use super::*;
 pub(crate) const LIFECYCLE_MANIFEST_PATH: &str = ".wheeljack/lifecycle.json";
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct LifecycleManifest {
     pub(crate) version: u32,
@@ -11,6 +12,7 @@ pub(crate) struct LifecycleManifest {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct LifecycleTask {
     #[serde(default)]
@@ -32,6 +34,7 @@ pub(crate) struct LifecycleTask {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LifecycleManifestDto {
     pub(crate) path: String,
@@ -43,6 +46,7 @@ pub(crate) struct LifecycleManifestDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LifecycleRunDto {
     pub(crate) id: String,

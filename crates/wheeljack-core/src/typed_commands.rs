@@ -1,0 +1,82 @@
+//! Core commands with a typed request and response.
+//!
+//! One declaration in [`typed_commands!`] yields both the dispatch arm and the
+//! TypeScript signature the WebView's `callCore` is checked against, so the two
+//! cannot drift. Commands not declared here still go through the untyped `match`
+//! in `Core::dispatch`; move them over one group at a time by giving the handler
+//! a request type and a response type and adding a line below.
+
+use anyhow::Result;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::dto::*;
+use crate::protocol::CommandError;
+use crate::terminal_runtime::{TerminalFrame, TerminalSearchResult};
+use crate::Core;
+
+fn typed_call<Request: DeserializeOwned, Response: Serialize>(
+    command: &str,
+    payload: Value,
+    handler: impl FnOnce(Request) -> Result<Response>,
+) -> std::result::Result<Value, CommandError> {
+    // A caller with nothing to say may send no payload at all.
+    let payload = if payload.is_null() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        payload
+    };
+    let request = serde_json::from_value::<Request>(payload).map_err(|error| {
+        CommandError::new("invalid_request", format!("{command} request: {error}"))
+    })?;
+    let response = handler(request).map_err(CommandError::failed)?;
+    serde_json::to_value(response).map_err(|error| CommandError::failed(error.into()))
+}
+
+macro_rules! typed_commands {
+    ($( $name:literal => $handler:ident($request:ty) -> $response:ty; )*) => {
+        impl Core {
+            /// Runs `command` when it is a typed command; otherwise hands the
+            /// payload back for the untyped dispatcher.
+            pub(crate) fn dispatch_typed(
+                &self,
+                command: &str,
+                payload: Value,
+            ) -> std::result::Result<std::result::Result<Value, CommandError>, Value> {
+                match command {
+                    $( $name => Ok(typed_call(command, payload, |request: $request| -> Result<$response> {
+                        self.$handler(request)
+                    })), )*
+                    _ => Err(payload),
+                }
+            }
+        }
+
+        /// Name, request type and response type of each typed command, as TypeScript.
+        #[cfg(test)]
+        pub(crate) fn typed_command_signatures(
+            config: &ts_rs::Config,
+            visitor: &mut impl ts_rs::TypeVisitor,
+        ) -> Vec<(&'static str, String, String)> {
+            use ts_rs::TS;
+            vec![$({
+                visitor.visit::<$request>();
+                <$request as TS>::visit_generics(visitor);
+                visitor.visit::<$response>();
+                <$response as TS>::visit_generics(visitor);
+                ($name, <$request as TS>::name(config), <$response as TS>::name(config))
+            },)*]
+        }
+    };
+}
+
+typed_commands! {
+    "git_diff" => git_diff(GitPathRequest) -> GitDiffDto;
+    "git_status" => git_status(GitStatusRequest) -> GitStatusDto;
+    "session_list" => session_list(SessionListRequest) -> Vec<SessionHistoryItemDto>;
+    "session_search" => session_search(SessionSearchRequest) -> Vec<SessionSearchResultDto>;
+    "session_transcript_page" => session_transcript_page(SessionTranscriptPageRequest) -> SessionTranscriptPageDto;
+    "terminal_search" => terminal_search(TerminalSearchRequest) -> TerminalSearchResult;
+    "terminal_viewport" => terminal_viewport(TerminalViewportRequest) -> TerminalFrame;
+}

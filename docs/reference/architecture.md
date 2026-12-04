@@ -103,6 +103,40 @@ It is a flat `match` grouped by command prefix:
 | `settings_*`, `state_backup_export` | preferences and durable state |
 | `updater_*` | check, download, recovery |
 
+### Generated types and typed commands
+
+The WebView does not hand-write the shapes that cross this boundary. The Rust wire
+types derive `ts_rs::TS` under `cfg(test)`, and
+`crates/wheeljack-core/src/tests/bindings.rs` renders them into the checked-in
+`apps/desktop/src/generated/core.ts`. That test fails when the file is stale;
+regenerate it with:
+
+```sh
+WHEELJACK_UPDATE_BINDINGS=1 cargo test -p wheeljack-core typescript_bindings
+```
+
+`types.ts` aliases the generated types. Field names and optionality always come from
+Rust; the shell only narrows a field where it knows more than the wire type says, such
+as a `String` the core restricts to a few values. A field the core sends as `null` is
+typed `T | null`, not `T | undefined`: convert at the boundary rather than widening
+shell-owned state.
+
+`callCore` is typed from the same file:
+
+- `UntypedCoreCommand` is every command name `Core::dispatch` matches, so a misspelt
+  command does not compile.
+- `CoreCommands` maps each command declared in `typed_commands.rs` to its request and
+  response types. One line there produces both the dispatch arm and the TypeScript
+  signature:
+
+  ```rust
+  "terminal_search" => terminal_search(TerminalSearchRequest) -> TerminalSearchResult;
+  ```
+
+Most commands are still untyped: they take a JSON payload and trust the caller's
+`callCore<T>`. Move a command over by giving its handler a request struct and a typed
+return value, deleting its arm from the untyped `match`, and adding the line above.
+
 ### Events — core to WebView
 
 The core pushes over the `Channel` opened by `core_connect`:
@@ -254,7 +288,8 @@ An adapter's own environment overrides these.
 | `src/*.test.ts` | pure logic modules |
 | `src/*.test.tsx` | rendered behaviour via `@testing-library/react` under jsdom |
 | `src/sourceContract.test.ts` | invariants with no runtime surface, asserted against raw source text |
-| `src/coreCommandContract.test.ts` | every `callCore("…")` command the shell uses exists in `Core::dispatch` |
+| `src/coreCommands.test.ts` | compile-time expectations for `callCore`: unknown commands and wrong payloads must not type-check |
+| `crates/wheeljack-core/src/tests/bindings.rs` | the generated TypeScript wire types match the Rust types |
 
 `sourceContract.test.ts` is a lint, not a behaviour suite. It pins file layout as well as
 behaviour, so a rename or an extraction fails it while behaviour is unchanged. Do not add

@@ -83,6 +83,7 @@ pub(crate) fn rebind_prompt_deliveries(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PromptDeliveryPayload {
     pub(crate) prompt: String,
@@ -104,6 +105,7 @@ pub(crate) struct PromptDeliveryPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PromptDeliveryDto {
     pub(crate) id: String,
@@ -122,6 +124,7 @@ pub(crate) struct PromptDeliveryDto {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SubmitPromptDeliveryRequest {
     pub(crate) client_prompt_id: String,

@@ -18,6 +18,10 @@ ureq = "2"
 url = "2"
 uuid = { version = "1", features = ["v7", "serde"] }
 
+[dev-dependencies]
+# Generates the WebView's TypeScript wire types from the DTOs (see src/tests/bindings.rs).
+ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61.3", features = [
   "Win32_Foundation",

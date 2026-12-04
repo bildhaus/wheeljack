@@ -63,6 +63,7 @@ mod startup_recovery;
 mod state_backup;
 mod terminal_nodes;
 mod terminal_runtime;
+mod typed_commands;
 mod updater;
 mod usage;
 use adapter_updates::{discover_adapter_updates, execute_adapter_update, AdapterUpdatePlan};
@@ -1112,6 +1113,11 @@ impl Core {
     }
 
     fn dispatch(&self, command: &str, payload: Value) -> std::result::Result<Value, CommandError> {
+        // Typed commands are declared in `typed_commands.rs`; the rest follow.
+        let payload = match self.dispatch_typed(command, payload) {
+            Ok(result) => return result,
+            Err(payload) => payload,
+        };
         match command {
             "core_handshake" => self.core_handshake(payload),
             "system_diagnostics_run" => self.system_diagnostics_run().map_err(CommandError::failed),
@@ -1237,8 +1243,6 @@ impl Core {
             "ops_scheduler_recover" => self
                 .ops_scheduler_recover(payload)
                 .map_err(CommandError::failed),
-            "git_status" => self.git_status(payload).map_err(CommandError::failed),
-            "git_diff" => self.git_diff(payload).map_err(CommandError::failed),
             "git_worktree_create" => self
                 .git_worktree_create(payload)
                 .map_err(CommandError::failed),
@@ -1374,21 +1378,12 @@ impl Core {
             "pty_spawn" => self.pty_spawn(payload).map_err(CommandError::failed),
             "pty_write" => self.pty_write(payload).map_err(CommandError::failed),
             "pty_resize" => self.pty_resize(payload).map_err(CommandError::failed),
-            "terminal_viewport" => self
-                .terminal_viewport(payload)
-                .map_err(CommandError::failed),
-            "terminal_search" => self.terminal_search(payload).map_err(CommandError::failed),
             "pty_kill" => self.pty_kill(payload).map_err(CommandError::failed),
-            "session_list" => self.session_list(payload).map_err(CommandError::failed),
             "session_statuses" => self.session_statuses(payload).map_err(CommandError::failed),
             "session_kill" => self.session_kill(payload).map_err(CommandError::failed),
             "session_transcript" => self
                 .session_transcript(payload)
                 .map_err(CommandError::failed),
-            "session_transcript_page" => self
-                .session_transcript_page(payload)
-                .map_err(CommandError::failed),
-            "session_search" => self.session_search(payload).map_err(CommandError::failed),
             "session_event_append" => self
                 .session_event_append(payload)
                 .map_err(CommandError::failed),
@@ -2257,23 +2252,17 @@ impl Core {
         )?)?)
     }
 
-    fn git_status(&self, payload: Value) -> Result<Value> {
-        let path = required_str(&payload, "path")?;
-        let include_worktrees = payload
-            .get("includeWorktrees")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        Ok(serde_json::to_value(read_git_status(
+    fn git_status(&self, request: GitStatusRequest) -> Result<GitStatusDto> {
+        let path = required_field(&request.path, "path")?;
+        Ok(read_git_status(
             &expand_home_path(path),
-            include_worktrees,
-        ))?)
+            request.include_worktrees,
+        ))
     }
 
-    fn git_diff(&self, payload: Value) -> Result<Value> {
-        let path = required_str(&payload, "path")?;
-        Ok(serde_json::to_value(read_git_diff(&expand_home_path(
-            path,
-        ))?)?)
+    fn git_diff(&self, request: GitPathRequest) -> Result<GitDiffDto> {
+        let path = required_field(&request.path, "path")?;
+        read_git_diff(&expand_home_path(path))
     }
 
     fn git_worktree_create(&self, payload: Value) -> Result<Value> {
@@ -5217,42 +5206,27 @@ impl Core {
         Ok(Value::Null)
     }
 
-    fn terminal_viewport(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
-        let display_offset = payload
-            .get("displayOffset")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("terminal_viewport payload.displayOffset is required"))?;
-        let display_offset =
-            usize::try_from(display_offset).context("terminal viewport offset is too large")?;
+    fn terminal_viewport(&self, request: TerminalViewportRequest) -> Result<TerminalFrame> {
+        let session_id = required_field(&request.session_id, "sessionId")?;
         let sessions = self.lock_pty_sessions()?;
         let session = sessions
             .get(session_id)
             .ok_or_else(|| anyhow!("unknown session: {session_id}"))?;
         let mut terminal = lock_terminal_model(&session.terminal);
-        let frame = terminal.set_viewport(display_offset);
-        let response = serde_json::to_value(&frame)?;
-        emit_terminal_frame(&*self.events, frame);
-        Ok(response)
+        let frame = terminal.set_viewport(request.display_offset);
+        emit_terminal_frame(&*self.events, frame.clone());
+        Ok(frame)
     }
 
-    fn terminal_search(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
-        let query = payload
-            .get("query")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("terminal_search payload.query is required"))?;
-        let case_sensitive = payload
-            .get("caseSensitive")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    fn terminal_search(&self, request: TerminalSearchRequest) -> Result<TerminalSearchResult> {
+        let session_id = required_field(&request.session_id, "sessionId")?;
         let terminal = self
             .lock_pty_sessions()?
             .get(session_id)
             .map(|session| session.terminal.clone())
             .ok_or_else(|| anyhow!("unknown session: {session_id}"))?;
-        let result = lock_terminal_model(&terminal).search(query, case_sensitive);
-        Ok(serde_json::to_value(result)?)
+        let result = lock_terminal_model(&terminal).search(&request.query, request.case_sensitive);
+        Ok(result)
     }
 
     fn pty_kill(&self, payload: Value) -> Result<Value> {
@@ -5269,14 +5243,10 @@ impl Core {
         Ok(Value::Null)
     }
 
-    fn session_list(&self, payload: Value) -> Result<Value> {
-        let limit = payload
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(30)
-            .clamp(1, 100) as i64;
+    fn session_list(&self, request: SessionListRequest) -> Result<Vec<SessionHistoryItemDto>> {
+        let limit = request.limit.unwrap_or(30).clamp(1, 100) as i64;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(load_session_history(&db, limit)?)?)
+        load_session_history(&db, limit)
     }
 
     fn session_statuses(&self, payload: Value) -> Result<Value> {
@@ -5336,18 +5306,14 @@ impl Core {
         })?)
     }
 
-    fn session_transcript_page(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
-        let before_seq = payload.get("beforeSeq").and_then(Value::as_u64);
-        let limit = payload
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(250)
-            .clamp(1, 500) as usize;
-        let visible = payload
-            .get("visible")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    fn session_transcript_page(
+        &self,
+        request: SessionTranscriptPageRequest,
+    ) -> Result<SessionTranscriptPageDto> {
+        let session_id = required_field(&request.session_id, "sessionId")?;
+        let before_seq = request.before_seq;
+        let limit = request.limit.unwrap_or(250).clamp(1, 500) as usize;
+        let visible = request.visible;
         let db = self.lock_db()?;
         let (chunks, total_chunk_count) =
             load_session_chunk_page(&db, session_id, before_seq, limit)?;
@@ -5363,7 +5329,7 @@ impl Core {
         } else {
             false
         };
-        Ok(serde_json::to_value(SessionTranscriptPageDto {
+        Ok(SessionTranscriptPageDto {
             session_id: session_id.to_string(),
             text,
             chunk_count: chunks.len(),
@@ -5371,13 +5337,13 @@ impl Core {
             start_seq,
             end_seq,
             has_more,
-        })?)
+        })
     }
 
-    fn session_search(&self, payload: Value) -> Result<Value> {
-        let query = required_str(&payload, "query")?;
+    fn session_search(&self, request: SessionSearchRequest) -> Result<Vec<SessionSearchResultDto>> {
+        let query = required_field(&request.query, "query")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(search_session_history(&db, query)?)?)
+        search_session_history(&db, query)
     }
 
     fn terminal_session_index(&self, payload: Value) -> Result<Value> {
@@ -6863,6 +6829,14 @@ fn load_project_dto(db: &Connection, project_id: &str) -> Result<ProjectDto> {
         github_remote: git.github_remote,
         path_exists: git.path_exists,
     })
+}
+
+/// A typed request field that must not be empty.
+fn required_field<'a>(value: &'a str, key: &str) -> Result<&'a str> {
+    if value.is_empty() {
+        bail!("payload.{key} is required");
+    }
+    Ok(value)
 }
 
 fn required_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str> {

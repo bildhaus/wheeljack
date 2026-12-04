@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDto {
     pub id: String,
@@ -24,23 +25,29 @@ pub struct ProjectDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct BotLaunchDto {
     pub adapter_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub thinking: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct BotProfileDto {
     pub id: String,
     pub scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub project_id: Option<String>,
     pub name: String,
     pub role_description: String,
@@ -48,27 +55,33 @@ pub struct BotProfileDto {
     pub launch: BotLaunchDto,
     pub launch_count: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub last_used_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct BotProfileInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub id: Option<String>,
     pub scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub project_id: Option<String>,
     pub name: String,
     pub role_description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub avatar_seed: Option<String>,
     pub launch: BotLaunchDto,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct BotUpsertRequest {
     pub bot: BotProfileInput,
@@ -77,6 +90,7 @@ pub struct BotUpsertRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectFileCatalogDto {
     pub files: Vec<String>,
@@ -98,6 +112,7 @@ fn default_project_agent_access() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct KanbanColumnDto {
     pub id: String,
@@ -106,6 +121,7 @@ pub struct KanbanColumnDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct KanbanCardDto {
     pub id: String,
@@ -140,6 +156,7 @@ fn default_review_policy() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct KanbanBoardDto {
     pub version: u32,
@@ -148,6 +165,7 @@ pub struct KanbanBoardDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDocumentDto {
     pub kind: String,
@@ -158,10 +176,12 @@ pub struct ProjectDocumentDto {
     pub format: String,
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub board: Option<KanbanBoardDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDocumentsDto {
     pub project_path: String,
@@ -169,6 +189,7 @@ pub struct ProjectDocumentsDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDocumentWriteDto {
     pub kind: String,
@@ -177,6 +198,7 @@ pub struct ProjectDocumentWriteDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDocumentsWriteRequest {
     pub project_path: String,
@@ -186,6 +208,7 @@ pub struct ProjectDocumentsWriteRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDocumentsWritePreviewDto {
     pub preview_id: String,
@@ -196,6 +219,7 @@ pub struct ProjectDocumentsWritePreviewDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CameraDto {
     pub x: f64,
@@ -204,18 +228,22 @@ pub struct CameraDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CanvasCameraStore {
     pub(crate) x: f64,
     pub(crate) y: f64,
     pub(crate) scale: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) grid_x: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) grid_y: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) selected_node_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) focused_node_id: Option<String>,
 }
 
@@ -244,6 +272,7 @@ impl CanvasCameraStore {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CanvasNodeDto {
     pub id: String,
@@ -256,12 +285,16 @@ pub struct CanvasNodeDto {
     pub height: f64,
     pub z_index: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub col_span: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub row_span: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub single_pane_width: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub single_pane_height: Option<f64>,
     pub data: Value,
     pub created_at: String,
@@ -269,6 +302,7 @@ pub struct CanvasNodeDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CanvasEdgeDto {
     pub id: String,
@@ -279,6 +313,7 @@ pub struct CanvasEdgeDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CanvasDto {
     pub id: String,
@@ -287,8 +322,10 @@ pub struct CanvasDto {
     pub theme_id: String,
     pub camera: CameraDto,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub grid_x: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub grid_y: Option<i64>,
     #[serde(default)]
     pub selected_node_ids: Vec<String>,
@@ -298,6 +335,7 @@ pub struct CanvasDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CanvasPatchDto {
     pub project: Option<ProjectDto>,
@@ -310,6 +348,7 @@ pub struct CanvasPatchDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CanvasSplitAxisDto {
     Columns,
@@ -317,6 +356,7 @@ pub(crate) enum CanvasSplitAxisDto {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CanvasLayoutModeDto {
     Auto,
@@ -325,6 +365,7 @@ pub(crate) enum CanvasLayoutModeDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(tag = "type")]
 pub(crate) enum CanvasSplitNodeDto {
     #[serde(rename = "leaf")]
@@ -342,6 +383,7 @@ pub(crate) enum CanvasSplitNodeDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CanvasLayoutDocumentDto {
     pub(crate) version: u32,
@@ -351,6 +393,7 @@ pub(crate) struct CanvasLayoutDocumentDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CanvasLayoutDto {
     pub(crate) canvas_id: String,
@@ -362,6 +405,7 @@ pub(crate) struct CanvasLayoutDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinationChecklistPlanRequest {
     pub nodes: Vec<CanvasNodeDto>,
@@ -370,6 +414,7 @@ pub struct CoordinationChecklistPlanRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinationChecklistPlanResponse {
     pub nodes: Vec<CanvasNodeDto>,
@@ -377,6 +422,7 @@ pub struct CoordinationChecklistPlanResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct IntentParseRequest {
     pub transcript: String,
@@ -384,6 +430,7 @@ pub struct IntentParseRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ParsedIntentDto {
     pub id: String,
@@ -397,6 +444,7 @@ pub struct ParsedIntentDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct IntentExecuteRequest {
     pub intent: ParsedIntentDto,
@@ -404,6 +452,7 @@ pub struct IntentExecuteRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct IntentResultDto {
     pub ok: bool,
@@ -411,15 +460,18 @@ pub struct IntentResultDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct OrchestratorAssignmentDto {
     pub target: String,
     pub task: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct OrchestratorRouteRequest {
     pub transcript: String,
@@ -433,6 +485,7 @@ pub struct OrchestratorRouteRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct OrchestratorRouteDto {
     pub target: String,
@@ -450,6 +503,7 @@ pub struct OrchestratorRouteDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct OrchestratorRouteResultDto {
     pub ok: bool,
@@ -459,6 +513,7 @@ pub struct OrchestratorRouteResultDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RouteRequest {
     pub(crate) workspace_id: String,
@@ -475,6 +530,7 @@ pub(crate) struct RouteRequest {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RouteTargetPreviewDto {
     pub(crate) task_id: Option<String>,
@@ -489,6 +545,7 @@ pub(crate) struct RouteTargetPreviewDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RouteTargetResultDto {
     pub(crate) task_id: Option<String>,
@@ -500,6 +557,7 @@ pub(crate) struct RouteTargetResultDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RoutePreviewDto {
     pub(crate) preview_id: String,
@@ -513,6 +571,7 @@ pub(crate) struct RoutePreviewDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RouteExecuteDto {
     pub(crate) ok: bool,
@@ -522,6 +581,7 @@ pub(crate) struct RouteExecuteDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionEventAppendRequest {
     pub(crate) session_id: String,
@@ -534,6 +594,7 @@ pub(crate) struct SessionEventAppendRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AdapterDto {
     pub id: String,
@@ -546,8 +607,10 @@ pub struct AdapterDto {
     pub launch_command: String,
     pub prompt_injection: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub presentation: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub streaming: Option<Value>,
     pub status: String,
     pub setup_hint: String,
@@ -558,6 +621,7 @@ pub struct AdapterDto {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AdapterLaunchConfig {
     #[serde(default)]
@@ -569,6 +633,7 @@ pub(crate) struct AdapterLaunchConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AdapterProbeDto {
     pub adapter_id: String,
@@ -584,6 +649,7 @@ pub struct AdapterProbeDto {
     #[serde(default)]
     pub verified_args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub verification_fingerprint: Option<String>,
 }
 
@@ -592,6 +658,7 @@ fn default_adapter_enabled() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHistoryItemDto {
     pub id: String,
@@ -610,6 +677,7 @@ pub struct SessionHistoryItemDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionTranscriptDto {
     pub session_id: String,
@@ -618,6 +686,7 @@ pub struct SessionTranscriptDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionTranscriptPageDto {
     pub session_id: String,
@@ -630,6 +699,7 @@ pub struct SessionTranscriptPageDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSearchResultDto {
     pub session_id: String,
@@ -643,6 +713,7 @@ pub struct SessionSearchResultDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitStatusDto {
     pub is_repo: bool,
@@ -655,6 +726,7 @@ pub struct GitStatusDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitDiffDto {
     pub is_repo: bool,
@@ -663,6 +735,7 @@ pub struct GitDiffDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitWorktreeDto {
     pub path: String,
@@ -674,6 +747,7 @@ pub struct GitWorktreeDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct UpdaterPlatformDto {
     pub key: String,
@@ -683,6 +757,7 @@ pub struct UpdaterPlatformDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateInfoDto {
     pub version: String,
@@ -696,6 +771,7 @@ pub struct UpdateInfoDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct UpdaterStatusDto {
     pub current_version: String,
@@ -706,6 +782,7 @@ pub struct UpdaterStatusDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct UpdaterDownloadDto {
     pub version: String,
@@ -716,6 +793,7 @@ pub struct UpdaterDownloadDto {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct GithubRelease {
     pub(crate) tag_name: Option<String>,
     pub(crate) name: Option<String>,
@@ -725,6 +803,7 @@ pub(crate) struct GithubRelease {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct GithubReleaseAsset {
     pub(crate) name: String,
     pub(crate) browser_download_url: String,
@@ -732,6 +811,7 @@ pub(crate) struct GithubReleaseAsset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitWorktreeCreateRequest {
     pub project_path: String,
@@ -743,6 +823,7 @@ pub struct GitWorktreeCreateRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitWorktreeCreateResult {
     pub worktree: GitWorktreeDto,
@@ -752,6 +833,7 @@ pub struct GitWorktreeCreateResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitWorktreeReviewRequest {
     pub project_path: String,
@@ -761,6 +843,7 @@ pub struct GitWorktreeReviewRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitWorktreeReviewResult {
     pub branch: String,
@@ -773,6 +856,7 @@ pub struct GitWorktreeReviewResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitWorktreeIntegrateRequest {
     pub project_path: String,
@@ -782,6 +866,7 @@ pub struct GitWorktreeIntegrateRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitWorktreeIntegrateResult {
     pub status: String,
@@ -795,6 +880,7 @@ pub struct GitWorktreeIntegrateResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitWorktreeRemoveRequest {
     pub project_path: String,
@@ -804,6 +890,7 @@ pub struct GitWorktreeRemoveRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitWorktreeRemoveResult {
     pub removed_path: String,
@@ -811,6 +898,7 @@ pub struct GitWorktreeRemoveResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitTaskWorkspacesCleanupRequest {
     pub project_path: String,
@@ -819,6 +907,7 @@ pub struct GitTaskWorkspacesCleanupRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitTaskWorkspacePreservedDto {
     pub path: String,
@@ -827,6 +916,7 @@ pub struct GitTaskWorkspacePreservedDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitTaskWorkspacesCleanupResult {
     pub removed_worktrees: Vec<String>,
@@ -836,6 +926,7 @@ pub struct GitTaskWorkspacesCleanupResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinationBoardEnsureRequest {
     pub cwd: String,
@@ -847,6 +938,7 @@ pub struct CoordinationBoardEnsureRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinationAgentEventDto {
     pub callsign: String,
@@ -866,6 +958,7 @@ pub struct CoordinationAgentEventDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinationBoardFilesDto {
     pub board_id: String,
@@ -876,6 +969,7 @@ pub struct CoordinationBoardFilesDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinationTaskDto {
     pub id: String,
@@ -890,6 +984,7 @@ pub struct CoordinationTaskDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinationBoardSyncRequest {
     pub cwd: String,
@@ -900,6 +995,7 @@ pub struct CoordinationBoardSyncRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinationBoardEventsRequest {
     pub cwd: String,
@@ -908,6 +1004,7 @@ pub struct CoordinationBoardEventsRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinationRunStepDto {
     pub id: String,
@@ -916,6 +1013,7 @@ pub struct CoordinationRunStepDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinationRunProgressDto {
     pub run_id: String,
@@ -925,6 +1023,7 @@ pub struct CoordinationRunProgressDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinationBoardEventDto {
     pub id: String,
@@ -941,6 +1040,7 @@ pub struct CoordinationBoardEventDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinationBoardEventsResponse {
     pub events: Vec<CoordinationBoardEventDto>,
@@ -949,6 +1049,7 @@ pub struct CoordinationBoardEventsResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AgentAutonomyPolicyDto {
     #[serde(default = "default_true")]
@@ -1022,6 +1123,7 @@ fn default_autonomy_rate() -> u8 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AgentControlRequestDto {
     pub request_id: String,
@@ -1042,6 +1144,7 @@ pub struct AgentControlRequestDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AgentControlAuthorizationDto {
     pub request_id: String,
@@ -1054,6 +1157,7 @@ pub struct AgentControlAuthorizationDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AgentControlResultRequest {
     pub request_id: String,
@@ -1067,6 +1171,7 @@ pub struct AgentControlResultRequest {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AgentControlAuditDto {
     pub id: i64,
@@ -1080,4 +1185,80 @@ pub struct AgentControlAuditDto {
     pub target_node_id: Option<String>,
     pub child_node_id: Option<String>,
     pub created_at: String,
+}
+
+// Requests of the typed commands declared in `typed_commands.rs`. A field with a
+// serde default may be left out by the caller, so it is optional in TypeScript.
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct GitPathRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusRequest {
+    pub path: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub include_worktrees: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListRequest {
+    /// Defaults to 30; clamped to 1..=100.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchRequest {
+    pub query: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTranscriptPageRequest {
+    pub session_id: String,
+    /// Return chunks older than this sequence number.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub before_seq: Option<u64>,
+    /// Defaults to 250; clamped to 1..=500.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub limit: Option<u64>,
+    /// Decode to the text a terminal would show rather than the raw stream.
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSearchRequest {
+    pub session_id: String,
+    pub query: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub case_sensitive: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalViewportRequest {
+    pub session_id: String,
+    /// Lines scrolled back from the live screen; 0 is the bottom.
+    pub display_offset: usize,
 }

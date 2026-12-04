@@ -94,7 +94,7 @@ export function TerminalSearch({
     const refreshing = searchedRef.current === searchKey;
     // Debounced: every keystroke would otherwise scan the whole scrollback.
     const timer = window.setTimeout(() => {
-      void callCore<TerminalSearchResult>("terminal_search", { sessionId, query })
+      void callCore("terminal_search", { sessionId, query })
         .then((next) => {
           if (requestRef.current !== request) return;
           searchedRef.current = searchKey;

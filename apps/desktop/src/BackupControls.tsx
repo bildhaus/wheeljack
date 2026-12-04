@@ -1,3 +1,4 @@
+import type * as Wire from "./generated/core";
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { callCore } from "./core";
@@ -7,14 +8,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "./components/ui/alert-dialog";
 
-interface BackupPreview {
-  fingerprint: string;
-  createdAt: string;
-  projectCount: number;
-  sessionCount: number;
-  attachmentCount: number;
-  totalBytes: number;
-}
+type BackupPreview = Wire.BackupPreview;
 
 export function BackupControls() {
   const [busy, setBusy] = useState(false);

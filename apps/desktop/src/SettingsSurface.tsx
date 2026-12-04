@@ -1,3 +1,4 @@
+import type * as Wire from "./generated/core";
 import { AI, CheckIcon, ChevronDownIcon, ChevronLeft, Key, RefreshCw, Search, Terminal } from "./SargamIcon";
 
 import { invoke } from "@tauri-apps/api/core";
@@ -63,14 +64,7 @@ const uiFontPresets = ["Geist Variable", "Open Sans Variable", "Inter Variable",
 const headingFontPresets = ["Geist Pixel", ...uiFontPresets];
 const codeFontPresets = ["JetBrains Mono Variable", "Cascadia Mono", "monospace", "Cascadia Code", "JetBrains Mono", "Fira Code", "Iosevka", "SFMono-Regular", "Menlo", "Consolas"];
 
-interface AttachmentStorageStatus {
-  fileCount: number;
-  totalBytes: number;
-  referencedCount: number;
-  unreferencedCount: number;
-  removedCount: number;
-  removedBytes: number;
-}
+type AttachmentStorageStatus = Wire.AttachmentStorageStatus;
 
 function formatStorageBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;

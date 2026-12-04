@@ -1,3 +1,4 @@
+import { adapterProbe, coordinationEvent } from "./testFixtures";
 import {
   appendPendingAgentUserMessage,
   agentLaunchArgs,
@@ -145,14 +146,14 @@ test("prefers ready, authenticated installed, installed, then first supported co
       enabled: true,
       supportsStructured: true,
       supportedApprovalPolicies: [],
-      probe: authStatus ? {
+      probe: authStatus ? adapterProbe({
         adapterId: id,
         authStatus,
         verificationStatus,
         verifiedArgs: verificationStatus === "verified" ? agentLaunchArgs(profile) : [],
         message: "",
         checkedAt: "",
-      } : undefined,
+      }) : undefined,
     };
   };
   const missing = candidate("claude-code", "missing");
@@ -296,14 +297,14 @@ test("marks every effective OpenCode profile change stale immediately", () => {
     enabled: true,
     supportsStructured: true,
     supportedApprovalPolicies: ["ask", "allow", "deny"],
-    probe: {
+    probe: adapterProbe({
       adapterId: "opencode",
       authStatus: "authenticated",
       verificationStatus: "verified",
       message: "Real agent turn verified.",
       checkedAt: "now",
       verifiedArgs: [],
-    },
+    }),
   };
 
   expect(staleAdapterAfterProfileChange(verifiedAdapter, profile, profile)).toBe(verifiedAdapter);
@@ -408,7 +409,7 @@ test("canonicalizes coordination callsigns to pane identities", () => {
 
   const normalized = normalizeOpsAgentIdentities(current, aliases);
   const updated = applyCoordinationEvents(normalized, {
-    events: [{
+    events: [coordinationEvent({
       id: "event-1",
       taskId: "task-1",
       task: "Identity",
@@ -416,7 +417,7 @@ test("canonicalizes coordination callsigns to pane identities", () => {
       status: "completed",
       expectedFiles: [],
       timestamp: "2026-07-23T12:00:00Z",
-    }],
+    })],
     cursors: { "Pi 2": 1 },
     warnings: [],
   }, aliases);
@@ -867,7 +868,7 @@ test("applies coordination events without changing unrelated cards", () => {
 
   const active = applyCoordinationEvents(current, {
     events: [
-      {
+      coordinationEvent({
         id: "event-1",
         taskId: "task-1",
         task: "Terminal parity",
@@ -883,14 +884,14 @@ test("applies coordination events without changing unrelated cards", () => {
           steps: [{ id: "render", label: "Render frames", state: "running" }],
         },
         timestamp: "2026-07-23T12:00:00Z",
-      },
+      }),
     ],
     cursors: { alpha: 3 },
     warnings: [],
   });
   const review = applyCoordinationEvents(active, {
     events: [
-      {
+      coordinationEvent({
         id: "event-2",
         taskId: "task-1",
         task: "Terminal parity",
@@ -899,7 +900,7 @@ test("applies coordination events without changing unrelated cards", () => {
         expectedFiles: [],
         note: "Needs review",
         timestamp: "2026-07-23T12:01:00Z",
-      },
+      }),
     ],
     cursors: { alpha: 3, beta: 1 },
     warnings: [],
@@ -937,7 +938,7 @@ test("turns completed worker coordination into a durable report queued for recon
 
   const result = applyCoordinationEvents(current, {
     events: [
-      {
+      coordinationEvent({
         id: "event-1",
         taskId: "task-1",
         task: "Ship",
@@ -945,8 +946,8 @@ test("turns completed worker coordination into a durable report queued for recon
         status: "done",
         expectedFiles: [],
         timestamp: "2026-07-23T12:00:00Z",
-      },
-      {
+      }),
+      coordinationEvent({
         id: "event-2",
         taskId: "task-1",
         task: "Ship",
@@ -955,7 +956,7 @@ test("turns completed worker coordination into a durable report queued for recon
         expectedFiles: [],
         handoff: "Implemented the feature.\nwheeljack.report {\"summary\":\"Feature shipped\",\"checks\":[\"bun run test — passed\"],\"risks\":[]}",
         timestamp: "2026-07-23T12:01:00Z",
-      },
+      }),
     ],
     cursors: { alpha: 1, beta: 1 },
     warnings: [],
@@ -1139,7 +1140,7 @@ test("keeps a running cleanup agent out of the ordinary Active lane", () => {
   });
 
   const result = applyCoordinationEvents(current, {
-    events: [{
+    events: [coordinationEvent({
       id: "cleanup-running",
       taskId: "cleanup-task",
       task: "Cleanup",
@@ -1147,7 +1148,7 @@ test("keeps a running cleanup agent out of the ordinary Active lane", () => {
       status: "running",
       expectedFiles: [],
       timestamp: "2026-07-23T12:00:01Z",
-    }],
+    })],
     cursors: { "cleanup-agent": 1 },
     warnings: [],
   });
@@ -1161,7 +1162,7 @@ test("persists a deduplicated coordination timeline and elapsed boundaries", () 
     cards: [{ id: "task-1", title: "Timeline", columnId: "queued" }],
   });
   const response = {
-    events: [{
+    events: [coordinationEvent({
       id: "event-1",
       taskId: "task-1",
       task: "Timeline",
@@ -1170,7 +1171,7 @@ test("persists a deduplicated coordination timeline and elapsed boundaries", () 
       expectedFiles: ["src/App.tsx"],
       note: "Implementing the reducer",
       timestamp: "2026-07-23T12:00:00Z",
-    }],
+    })],
     cursors: { claude: 1 },
     warnings: [],
   };
@@ -1332,7 +1333,7 @@ test("requests a pause without committing state until the agent reports paused",
   expect(requested.cards[0].paused).not.toBe(true);
 
   const paused = applyCoordinationEvents(requested, {
-    events: [{
+    events: [coordinationEvent({
       id: "event-paused",
       taskId: "task-1",
       task: "Pause safely",
@@ -1341,7 +1342,7 @@ test("requests a pause without committing state until the agent reports paused",
       expectedFiles: [],
       note: "Progress saved and work paused",
       timestamp: "2026-07-23T12:06:00Z",
-    }],
+    })],
     cursors: { claude: 1 },
     warnings: [],
   });
@@ -1395,7 +1396,7 @@ test("preserves structured reviewer verdicts from coordination handoffs", () => 
     cards: [{ id: "task-review", title: "Review", columnId: "review" }],
   });
   const reviewed = applyCoordinationEvents(current, {
-    events: [{
+    events: [coordinationEvent({
       id: "reviewer.ndjson:2",
       taskId: "task-review",
       task: "Review",
@@ -1405,7 +1406,7 @@ test("preserves structured reviewer verdicts from coordination handoffs", () => 
       note: "Review complete",
       handoff: "REVIEW VERDICT: REQUEST CHANGES\nMissing coverage.",
       timestamp: "2026-07-23T12:00:00Z",
-    }],
+    })],
     cursors: { reviewer: 2 },
     warnings: [],
   });
@@ -1438,7 +1439,7 @@ test("backfills a legacy task contract from its worker's completion handoff", ()
     startedAt: "2026-08-08T11:00:00Z",
   };
   const completed = applyCoordinationEvents(state, {
-    events: [{
+    events: [coordinationEvent({
       id: "worker.ndjson:2",
       taskId: "legacy-task",
       task: "Legacy task",
@@ -1447,7 +1448,7 @@ test("backfills a legacy task contract from its worker's completion handoff", ()
       expectedFiles: ["src/shortcuts.ts"],
       handoff: `${directive}\nImplemented persistence and ran the focused suite.`,
       timestamp: "2026-08-08T12:00:00Z",
-    }],
+    })],
     cursors: { worker: 2 },
     warnings: [],
   });
