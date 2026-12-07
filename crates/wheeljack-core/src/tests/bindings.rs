@@ -243,7 +243,8 @@ fn render() -> String {
 /// The commands still handled by the untyped `match` in `Core::dispatch`, read
 /// from its source: the arms are string literals, so there is no table to ask.
 fn untyped_commands(typed: &[(&'static str, String, String)]) -> Vec<String> {
-    let source = include_str!("../lib.rs");
+    // A Windows checkout compiles the source in with CRLF line endings.
+    let source = include_str!("../lib.rs").replace("\r\n", "\n");
     let start = source
         .find("fn dispatch(&self, command: &str, payload: Value)")
         .expect("Core::dispatch");
@@ -295,7 +296,7 @@ fn bindings_path() -> PathBuf {
 
 #[test]
 fn typescript_bindings_match_the_rust_wire_types() {
-    let generated = render();
+    let generated = render().replace("\r\n", "\n");
     let path = bindings_path();
     if std::env::var_os(UPDATE_ENV).is_some() {
         std::fs::create_dir_all(path.parent().expect("bindings directory"))
