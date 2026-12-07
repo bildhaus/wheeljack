@@ -675,7 +675,10 @@ export function TerminalSurface({
       const button = lines < 0 ? 64 : 65;
       const cell = pointerCell(event);
       for (let index = 0; index < ticks; index++) writeMouse(cell, button, false, event);
-    } else if (activeFrame.alternateScroll && !event.shiftKey) {
+    } else if (activeFrame.altScreen && activeFrame.alternateScroll && !event.shiftKey) {
+      // Alternate scroll is on by default in the emulator. It only means "turn the
+      // wheel into arrow keys" on the alternate screen (less, vim); in a shell the
+      // wheel scrolls the scrollback.
       onWrite((lines < 0 ? "\u001b[A" : "\u001b[B").repeat(ticks));
     } else {
       // The core answers a viewport change with a full frame. Track the requested
