@@ -14,7 +14,9 @@ pub struct ProjectDto {
     pub icon: String,
     #[serde(default = "default_project_icon_color")]
     pub icon_color: String,
+    /// `default` or `full`.
     #[serde(default = "default_project_agent_access")]
+    #[cfg_attr(test, ts(type = "\"default\" | \"full\""))]
     pub agent_access: String,
     pub branch: String,
     pub dirty: bool,
@@ -296,6 +298,8 @@ pub struct CanvasNodeDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub single_pane_height: Option<f64>,
+    /// Pane state the shell owns; always a JSON object.
+    #[cfg_attr(test, ts(type = "Record<string, unknown>"))]
     pub data: Value,
     pub created_at: String,
     pub updated_at: String,
@@ -1205,6 +1209,138 @@ pub struct GitStatusRequest {
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub include_worktrees: bool,
+}
+
+/// The payload of a command that takes no arguments.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NoRequest {}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIdRequest {
+    pub project_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectOpenRequest {
+    /// A folder on disk. Opening a folder twice returns the same project.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectUpdateRequest {
+    pub project: ProjectDto,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRelinkRequest {
+    pub project_id: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRemoveRequest {
+    pub project_id: String,
+    /// Always refused: wheeljack never deletes a project folder.
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub delete_from_disk: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRemoveDto {
+    pub project_id: String,
+    pub archived: bool,
+    pub deleted_from_disk: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasIdRequest {
+    pub canvas_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasUpsertNodeRequest {
+    pub canvas_id: String,
+    pub node: CanvasNodeDto,
+}
+
+/// Lists a project's canvases, found by `projectId` or by one of its canvases.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasListProjectRequest {
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub canvas_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasCreateRequest {
+    pub project_id: String,
+    /// Defaults to the next free "Canvas N" name.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub name: Option<String>,
+    /// Defaults to `mono-dark`.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub theme_id: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub camera: Option<CameraDto>,
+    /// Defaults to the end of the project's canvas row.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub grid_x: Option<i64>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub grid_y: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasRenameRequest {
+    pub canvas_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasSetThemeRequest {
+    pub canvas_id: String,
+    pub theme_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasLayoutSaveRequest {
+    pub(crate) canvas_id: String,
+    pub(crate) layout: CanvasLayoutDocumentDto,
 }
 
 #[derive(Debug, Clone, Deserialize)]

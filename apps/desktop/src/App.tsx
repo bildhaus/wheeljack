@@ -716,9 +716,9 @@ export function App() {
       const projectReady = await waitForUi(() => Boolean(
         document.querySelector('button.wj-nav-item[aria-label="Smoke recovery"]:not(:disabled)'),
       ));
-      const smokeProjects = await callCore<Project[]>("project_list", {}).catch(() => []);
+      const smokeProjects = await callCore("project_list", {}).catch(() => []);
       const smokeCanvases = (await Promise.all(smokeProjects.map((item) =>
-        callCore<Canvas[]>("canvas_list_project", { projectId: item.id }).catch(() => []),
+        callCore("canvas_list_project", { projectId: item.id }).catch(() => []),
       ))).flat();
       const recoveryStored = smokeCanvases.some((item) =>
         item.nodes.some((node) => nodeTranscript(node.data).includes("wheeljack smoke restart recovery")),
@@ -1225,7 +1225,7 @@ export function App() {
         setConnection(connected);
         const [status, existingProjects, detectedAdapters, existingSessions, existingActivity, savedSettings, legacyWindowsPreferences] = await Promise.all([
           callCore<CoreStatus>("core_status", {}),
-          callCore<Project[]>("project_list", {}),
+          callCore("project_list", {}),
           callCore<Adapter[]>("adapter_detect", {}),
           listSessions(100),
           callCore<ActivityEvent[]>("activity_list", { limit: 100 }),
@@ -1346,11 +1346,11 @@ export function App() {
       if (projectRef.current && projectRef.current.id !== nextProject.id) {
         await flushPendingSavesRef.current();
       }
-      let projectCanvases = await callCore<Canvas[]>("canvas_list_project", {
+      let projectCanvases = await callCore("canvas_list_project", {
         projectId: nextProject.id,
       });
       if (!projectCanvases.length) {
-        const created = await callCore<Canvas>("canvas_create_project", {
+        const created = await callCore("canvas_create_project", {
           projectId: nextProject.id,
           name: "Canvas 1",
         });
@@ -1360,7 +1360,7 @@ export function App() {
         ?? projectCanvases.find((candidate) => candidate.id === preferencesRef.current.lastCanvasByProject[nextProject.id])
         ?? projectCanvases[0];
       if (!targetCanvasSummary) throw new Error("The project has no canvas to open.");
-      const targetCanvas = await callCore<Canvas>("canvas_get", { canvasId: targetCanvasSummary.id });
+      const targetCanvas = await callCore("canvas_get", { canvasId: targetCanvasSummary.id });
       setProject(nextProject);
       setCanvases(projectCanvases);
       await activateCanvas(targetCanvas, true);
@@ -1388,7 +1388,7 @@ export function App() {
   const activateCanvas = async (canvasSummary: Canvas, authoritative = false) => {
     const nextCanvas = authoritative
       ? canvasSummary
-      : await callCore<Canvas>("canvas_get", { canvasId: canvasSummary.id });
+      : await callCore("canvas_get", { canvasId: canvasSummary.id });
     if (canvasRef.current && canvasRef.current.id !== canvasSummary.id) {
       await flushPendingSavesRef.current();
     }
@@ -1416,7 +1416,7 @@ export function App() {
       opsAgentAliases(projectAgentNodes),
     );
     const [savedLayout, sessions] = await Promise.all([
-      callCore<{ mode?: LayoutMode; root?: unknown } | null>("canvas_layout_get", {
+      callCore("canvas_layout_get", {
         canvasId: nextCanvas.id,
       }).catch((cause) => {
         degraded.push(`layout: ${message(cause)}`);
@@ -1711,7 +1711,7 @@ export function App() {
     setError("");
     try {
       navigationVersionRef.current++;
-      const relinked = await callCore<Project>("project_relink", {
+      const relinked = await callCore("project_relink", {
         projectId: missingProject.id,
         path: selected,
       });
@@ -1732,7 +1732,7 @@ export function App() {
     setError("");
     try {
       navigationVersionRef.current++;
-      const opened = await callCore<Project>("project_open", { path });
+      const opened = await callCore("project_open", { path });
       setProjects((current) => [
         opened,
         ...current.filter((candidate) => candidate.id !== opened.id),
@@ -1944,9 +1944,9 @@ export function App() {
     setNodes((current) => [...current, optimisticNode]);
     applyLayout(optimisticLayout.root, nodeId, optimisticLayout.mode);
     try {
-      const saved = await callCore<CanvasNode>("canvas_upsert_node", {
+      const saved = await callCore("canvas_upsert_node", {
         canvasId: canvas.id,
-        node: optimisticNode as unknown as JsonObject,
+        node: optimisticNode,
       });
       setNodes((current) => current.map((candidate) => candidate.id === nodeId ? saved : candidate));
     } catch (cause) {
@@ -1962,7 +1962,7 @@ export function App() {
     setBusy(true);
     setError("");
     try {
-      const created = await callCore<Canvas>("canvas_create_project", {
+      const created = await callCore("canvas_create_project", {
         projectId: project.id,
         name: nextCanvasName(canvases),
       });
@@ -1977,7 +1977,7 @@ export function App() {
   };
 
   const persistProject = async (nextProject: Project) => {
-    const updated = await callCore<Project>("project_update", { project: nextProject });
+    const updated = await callCore("project_update", { project: nextProject });
     setProjects((current) => current.map((item) => item.id === updated.id ? updated : item));
     setProject((current) => current?.id === updated.id ? updated : current);
   };
@@ -2018,7 +2018,7 @@ export function App() {
     setBusy(true);
     setError("");
     try {
-      const renamed = await callCore<Canvas>("canvas_rename", { canvasId: canvas.id, name });
+      const renamed = await callCore("canvas_rename", { canvasId: canvas.id, name });
       setCanvases((current) => current.map((item) => item.id === renamed.id ? renamed : item));
       setCanvas(renamed);
       setCanvasMenuId(undefined);
@@ -3098,7 +3098,7 @@ export function App() {
         : await callCore<Session>("pty_spawn", {
             req: { nodeId: runtime.nodeId, nodeTitle: node.title, adapterId: runtime.adapterId, args: [], cwd, rows: 24, cols: 100 },
           });
-      const updated = await callCore<CanvasNode>("canvas_upsert_node", {
+      const updated = await callCore("canvas_upsert_node", {
         canvasId: canvas.id,
         node: {
           ...node,
@@ -3174,7 +3174,7 @@ export function App() {
   const savePaneData = async (node: CanvasNode, data: JsonObject) => {
     if (!canvas) return false;
     try {
-      const updated = await callCore<CanvasNode>("canvas_upsert_node", {
+      const updated = await callCore("canvas_upsert_node", {
         canvasId: canvas.id,
         node: { ...node, data, updatedAt: new Date().toISOString() },
       });
@@ -3383,7 +3383,7 @@ export function App() {
     } else if (targetNodeId) {
       let targetCanvas = canvases.find((candidate) => candidate.nodes.some((node) => node.id === targetNodeId));
       if (!targetCanvas) {
-        const refreshed = await callCore<Canvas[]>("canvas_list_project", { projectId: nextProject.id });
+        const refreshed = await callCore("canvas_list_project", { projectId: nextProject.id });
         setCanvases(refreshed);
         targetCanvas = refreshed.find((candidate) => candidate.nodes.some((node) => node.id === targetNodeId));
       }
@@ -8028,9 +8028,9 @@ async function persistNode(
     createdAt: timestamp,
     updatedAt: timestamp,
   };
-  return callCore<CanvasNode>("canvas_upsert_node", {
+  return callCore("canvas_upsert_node", {
     canvasId: canvas.id,
-    node: node as unknown as JsonObject,
+    node,
   });
 }
 

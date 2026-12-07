@@ -4,6 +4,16 @@
 
 /** Core commands with a typed request and response (`typed_commands.rs`). */
 export type CoreCommands = {
+  canvas_create_project: { request: CanvasCreateRequest, response: CanvasDto },
+  canvas_delete: { request: CanvasIdRequest, response: boolean },
+  canvas_get: { request: CanvasIdRequest, response: CanvasDto },
+  canvas_layout_get: { request: CanvasIdRequest, response: CanvasLayoutDto | null },
+  canvas_layout_save: { request: CanvasLayoutSaveRequest, response: CanvasLayoutDto },
+  canvas_list_project: { request: CanvasListProjectRequest, response: Array<CanvasDto> },
+  canvas_rename: { request: CanvasRenameRequest, response: CanvasDto },
+  canvas_reset_project: { request: ProjectIdRequest, response: CanvasDto },
+  canvas_set_theme: { request: CanvasSetThemeRequest, response: null },
+  canvas_upsert_node: { request: CanvasUpsertNodeRequest, response: CanvasNodeDto },
   git_diff: { request: GitPathRequest, response: GitDiffDto },
   git_status: { request: GitStatusRequest, response: GitStatusDto },
   ops_scheduler_claim: { request: OpsSchedulerClaimRequest, response: OpsTaskLease | null },
@@ -12,6 +22,12 @@ export type CoreCommands = {
   ops_scheduler_heartbeat: { request: OpsSchedulerHeartbeatRequest, response: OpsTaskLease },
   ops_scheduler_recover: { request: OpsSchedulerRecoverRequest, response: OpsTaskLease },
   ops_scheduler_status: { request: OpsSchedulerProjectRequest, response: OpsSchedulerConfig | null },
+  project_get: { request: ProjectIdRequest, response: ProjectDto },
+  project_list: { request: NoRequest, response: Array<ProjectDto> },
+  project_open: { request: ProjectOpenRequest, response: ProjectDto },
+  project_relink: { request: ProjectRelinkRequest, response: ProjectDto },
+  project_remove: { request: ProjectRemoveRequest, response: ProjectRemoveDto },
+  project_update: { request: ProjectUpdateRequest, response: ProjectDto },
   session_list: { request: SessionListRequest, response: Array<SessionHistoryItemDto> },
   session_search: { request: SessionSearchRequest, response: Array<SessionSearchResultDto> },
   session_transcript_page: { request: SessionTranscriptPageRequest, response: SessionTranscriptPageDto },
@@ -54,22 +70,12 @@ export type UntypedCoreCommand =
   | "callsign_panel_input_route"
   | "canvas_apply_patch"
   | "canvas_arrange_grid"
-  | "canvas_create_project"
-  | "canvas_delete"
   | "canvas_delete_node"
   | "canvas_delete_selected"
   | "canvas_duplicate_node"
-  | "canvas_get"
-  | "canvas_layout_get"
-  | "canvas_layout_save"
-  | "canvas_list_project"
-  | "canvas_rename"
   | "canvas_reorder_project"
-  | "canvas_reset_project"
   | "canvas_select_node"
-  | "canvas_set_theme"
   | "canvas_swap_nodes"
-  | "canvas_upsert_node"
   | "coordination_board_ensure"
   | "coordination_board_events"
   | "coordination_board_sync"
@@ -96,7 +102,6 @@ export type UntypedCoreCommand =
   | "project_documents_preview_write"
   | "project_documents_read"
   | "project_files_list"
-  | "project_get"
   | "project_lifecycle_current"
   | "project_lifecycle_inspect"
   | "project_lifecycle_logs"
@@ -104,11 +109,6 @@ export type UntypedCoreCommand =
   | "project_lifecycle_start"
   | "project_lifecycle_stop"
   | "project_lifecycle_trust"
-  | "project_list"
-  | "project_open"
-  | "project_relink"
-  | "project_remove"
-  | "project_update"
   | "prompt_input_writes"
   | "pty_input_blocked_reason"
   | "pty_kill"
@@ -215,9 +215,25 @@ export type CameraDto = { x: number, y: number, scale: number, };
 
 export type CanvasCameraStore = { x: number, y: number, scale: number, gridX?: number, gridY?: number, selectedNodeIds?: Array<string>, focusedNodeId?: string, };
 
+export type CanvasCreateRequest = { projectId: string, 
+/**
+ * Defaults to the next free "Canvas N" name.
+ */
+name?: string | null, 
+/**
+ * Defaults to `mono-dark`.
+ */
+themeId?: string | null, camera?: CameraDto | null, 
+/**
+ * Defaults to the end of the project's canvas row.
+ */
+gridX?: number | null, gridY?: number | null, };
+
 export type CanvasDto = { id: string, projectId: string, name: string, themeId: string, camera: CameraDto, gridX?: number, gridY?: number, selectedNodeIds: Array<string>, focusedNodeId: string | null, nodes: Array<CanvasNodeDto>, edges: Array<CanvasEdgeDto>, };
 
 export type CanvasEdgeDto = { id: string, sourceNodeId: string, targetNodeId: string, kind: string, label: string | null, };
+
+export type CanvasIdRequest = { canvasId: string, };
 
 export type CanvasLayoutDocumentDto = { version: number, mode: CanvasLayoutModeDto, root: CanvasSplitNodeDto | null, };
 
@@ -225,13 +241,30 @@ export type CanvasLayoutDto = { canvasId: string, surface: string, version: numb
 
 export type CanvasLayoutModeDto = "auto" | "manual";
 
-export type CanvasNodeDto = { id: string, canvasId: string, kind: string, title: string, x: number, y: number, width: number, height: number, zIndex: number, colSpan?: number, rowSpan?: number, singlePaneWidth?: number, singlePaneHeight?: number, data: JsonValue, createdAt: string, updatedAt: string, };
+export type CanvasLayoutSaveRequest = { canvasId: string, layout: CanvasLayoutDocumentDto, };
+
+/**
+ * Lists a project's canvases, found by `projectId` or by one of its canvases.
+ */
+export type CanvasListProjectRequest = { projectId?: string | null, canvasId?: string | null, };
+
+export type CanvasNodeDto = { id: string, canvasId: string, kind: string, title: string, x: number, y: number, width: number, height: number, zIndex: number, colSpan?: number, rowSpan?: number, singlePaneWidth?: number, singlePaneHeight?: number, 
+/**
+ * Pane state the shell owns; always a JSON object.
+ */
+data: Record<string, unknown>, createdAt: string, updatedAt: string, };
 
 export type CanvasPatchDto = { project: ProjectDto | null, themeId: string | null, camera: CameraDto | null, selectedNodeIds: Array<string> | null, focusedNodeId: JsonValue | null, nodes: Array<CanvasNodeDto> | null, edges: Array<CanvasEdgeDto> | null, };
+
+export type CanvasRenameRequest = { canvasId: string, name: string, };
+
+export type CanvasSetThemeRequest = { canvasId: string, themeId: string, };
 
 export type CanvasSplitAxisDto = "columns" | "rows";
 
 export type CanvasSplitNodeDto = { "type": "leaf", paneId: string, } | { "type": "split", axis: CanvasSplitAxisDto, ratio: number, first: CanvasSplitNodeDto, second: CanvasSplitNodeDto, };
+
+export type CanvasUpsertNodeRequest = { canvasId: string, node: CanvasNodeDto, };
 
 export type CoordinationAgentEventDto = { callsign: string, task: string, runId: string | null, taskId: string | null, status: string | null, expectedFiles: Array<string>, note: string | null, handoff: string | null, };
 
@@ -319,6 +352,11 @@ export type LifecycleRunDto = { id: string, projectId: string, kind: string, sta
 
 export type LifecycleTask = { command: Array<string> | null, windows: Array<string> | null, macos: Array<string> | null, linux: Array<string> | null, cwd: string | null, env: { [key in string]: string }, url: string | null, timeoutSeconds: number | null, };
 
+/**
+ * The payload of a command that takes no arguments.
+ */
+export type NoRequest = Record<symbol, never>;
+
 export type OpsSchedulerClaimRequest = { projectId: string, 
 /**
  * Identifies the WebView instance that will run the task.
@@ -380,11 +418,35 @@ export type ProjectDocumentsWritePreviewDto = { previewId: string, confirmationT
 
 export type ProjectDocumentsWriteRequest = { projectPath: string, writes: Array<ProjectDocumentWriteDto>, confirmationToken: string | null, };
 
-export type ProjectDto = { id: string, name: string, path: string, icon: string, iconColor: string, agentAccess: string, branch: string, dirty: boolean, githubRemote: boolean, pathExists: boolean, };
+export type ProjectDto = { id: string, name: string, path: string, icon: string, iconColor: string, 
+/**
+ * `default` or `full`.
+ */
+agentAccess: "default" | "full", branch: string, dirty: boolean, githubRemote: boolean, pathExists: boolean, };
 
 export type ProjectFileCatalogDto = { files: Array<string>, wheeljackDocuments: Array<string>, truncated: boolean, };
 
+export type ProjectIdRequest = { projectId: string, };
+
+export type ProjectOpenRequest = { 
+/**
+ * A folder on disk. Opening a folder twice returns the same project.
+ */
+path: string, };
+
 export type ProjectOpsStateRecord = { projectId: string, revision: number, state: JsonValue, updatedAt: string, };
+
+export type ProjectRelinkRequest = { projectId: string, path: string, };
+
+export type ProjectRemoveDto = { projectId: string, archived: boolean, deletedFromDisk: boolean, };
+
+export type ProjectRemoveRequest = { projectId: string, 
+/**
+ * Always refused: wheeljack never deletes a project folder.
+ */
+deleteFromDisk?: boolean, };
+
+export type ProjectUpdateRequest = { project: ProjectDto, };
 
 export type PromptDeliveryDto = { id: string, sessionId: string, seq: number, mode: string, state: string, payload: PromptDeliveryPayload | null, revision: number, attempts: number, errorCode: string | null, errorMessage: string | null, createdAt: string, updatedAt: string, deliveredAt: string | null, };
 

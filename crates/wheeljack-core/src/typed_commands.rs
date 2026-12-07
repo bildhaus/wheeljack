@@ -73,6 +73,16 @@ macro_rules! typed_commands {
 }
 
 typed_commands! {
+    "canvas_create_project" => canvas_create_project(CanvasCreateRequest) -> CanvasDto;
+    "canvas_delete" => canvas_delete(CanvasIdRequest) -> bool;
+    "canvas_get" => canvas_get(CanvasIdRequest) -> CanvasDto;
+    "canvas_layout_get" => canvas_layout_get(CanvasIdRequest) -> Option<CanvasLayoutDto>;
+    "canvas_layout_save" => canvas_layout_save(CanvasLayoutSaveRequest) -> CanvasLayoutDto;
+    "canvas_list_project" => canvas_list_project(CanvasListProjectRequest) -> Vec<CanvasDto>;
+    "canvas_rename" => canvas_rename(CanvasRenameRequest) -> CanvasDto;
+    "canvas_reset_project" => canvas_reset_project(ProjectIdRequest) -> CanvasDto;
+    "canvas_set_theme" => canvas_set_theme(CanvasSetThemeRequest) -> ();
+    "canvas_upsert_node" => canvas_upsert_node(CanvasUpsertNodeRequest) -> CanvasNodeDto;
     "git_diff" => git_diff(GitPathRequest) -> GitDiffDto;
     "git_status" => git_status(GitStatusRequest) -> GitStatusDto;
     "ops_scheduler_claim" => ops_scheduler_claim(OpsSchedulerClaimRequest) -> Option<OpsTaskLease>;
@@ -81,6 +91,12 @@ typed_commands! {
     "ops_scheduler_heartbeat" => ops_scheduler_heartbeat(OpsSchedulerHeartbeatRequest) -> OpsTaskLease;
     "ops_scheduler_recover" => ops_scheduler_recover(OpsSchedulerRecoverRequest) -> OpsTaskLease;
     "ops_scheduler_status" => ops_scheduler_status(OpsSchedulerProjectRequest) -> Option<OpsSchedulerConfig>;
+    "project_get" => project_get(ProjectIdRequest) -> ProjectDto;
+    "project_list" => project_list(NoRequest) -> Vec<ProjectDto>;
+    "project_open" => project_open(ProjectOpenRequest) -> ProjectDto;
+    "project_relink" => project_relink(ProjectRelinkRequest) -> ProjectDto;
+    "project_remove" => project_remove(ProjectRemoveRequest) -> ProjectRemoveDto;
+    "project_update" => project_update(ProjectUpdateRequest) -> ProjectDto;
     "session_list" => session_list(SessionListRequest) -> Vec<SessionHistoryItemDto>;
     "session_search" => session_search(SessionSearchRequest) -> Vec<SessionSearchResultDto>;
     "session_transcript_page" => session_transcript_page(SessionTranscriptPageRequest) -> SessionTranscriptPageDto;

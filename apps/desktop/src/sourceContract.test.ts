@@ -141,7 +141,7 @@ test("flushes pending Ops state before approving a project-document write", () =
 });
 
 test("supports missing-project recovery and avoids activating absent folders", () => {
-  expect(appSource).toContain('callCore<Project>("project_relink"');
+  expect(appSource).toContain('callCore("project_relink"');
   expect(appSource).toContain("projectId: missingProject.id");
   expect(appSource).toContain("const startupProject = existingProjects.find((candidate) => candidate.pathExists !== false)");
   expect(paritySource).toContain("Folder missing");
@@ -537,7 +537,7 @@ test("adds context menus without removing existing pane, project, or task contro
   expect(homeSource).toContain("<ProjectMenuItems context");
   expect(paritySource).toContain("Project settings");
   expect(paritySource).toContain('role="radiogroup" aria-label="Project icon"');
-  expect(appSource).toContain('callCore<Project>("project_update", { project: nextProject })');
+  expect(appSource).toContain('callCore("project_update", { project: nextProject })');
   expect(homeSource).toContain("<DropdownMenuTrigger asChild>");
   expect(opsSource).toContain("renderTaskMenuItems(card, cardRole, childProgress, true)");
   expect(opsSource).toContain("<DropdownMenuTrigger asChild>");
@@ -997,14 +997,14 @@ test("exposes canvas CRUD and restores the last canvas per project", () => {
   expect(appSource).toContain('className={`wj-canvas-tab${item.id === canvas?.id ? " active" : ""}`}');
   expect(appSource).toContain("if (item.id !== canvasRef.current?.id) await activateCanvas(item)");
   expect(appSource).toContain("open={canvasMenuId === item.id}");
-  expect(appSource).toContain('callCore<Canvas>("canvas_get"');
-  expect(appSource).toContain('callCore<Canvas>("canvas_create_project"');
-  expect(appSource).toContain('callCore<Canvas>("canvas_rename"');
+  expect(appSource).toContain('callCore("canvas_get"');
+  expect(appSource).toContain('callCore("canvas_create_project"');
+  expect(appSource).toContain('callCore("canvas_rename"');
   expect(appSource).toContain('callCore("canvas_delete"');
   expect(appSource).toContain("canvases.length <= 1");
   expect(appSource).toContain("Close every runtime pane");
   expect(appSource).toContain("preferencesRef.current.lastCanvasByProject[nextProject.id]");
-  expect(appSource).toContain('callCore<Canvas[]>("canvas_list_project", { projectId: nextProject.id })');
+  expect(appSource).toContain('callCore("canvas_list_project", { projectId: nextProject.id })');
 });
 
 test("offers every persisted pane type from New pane", () => {

@@ -48,9 +48,9 @@ export interface CoreStatus {
 
 export type StartupRecoveryState = Wire.StartupRecoveryState;
 
-export type Project = Narrow<Wire.ProjectDto, { agentAccess: AgentAccessMode }>;
+export type Project = Wire.ProjectDto;
 
-export type CanvasNode = Narrow<Wire.CanvasNodeDto, { data: JsonObject }>;
+export type CanvasNode = Wire.CanvasNodeDto;
 
 export type Canvas = Pick<Wire.CanvasDto, "id" | "projectId" | "name" | "themeId"> & { nodes: CanvasNode[] };
 
