@@ -4,6 +4,7 @@ const PENDING_LEASE_SECONDS: i64 = 45;
 const CLAIMED_LEASE_SECONDS: i64 = 120;
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OpsStateRecord {
     pub(crate) canvas_id: String,
@@ -14,6 +15,7 @@ pub(crate) struct OpsStateRecord {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectOpsStateRecord {
     pub(crate) project_id: String,
@@ -23,6 +25,7 @@ pub(crate) struct ProjectOpsStateRecord {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OpsSchedulerConfig {
     pub(crate) project_id: String,
@@ -35,6 +38,7 @@ pub(crate) struct OpsSchedulerConfig {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OpsTaskLease {
     pub(crate) id: String,
@@ -667,7 +671,32 @@ fn next_task_id(db: &Connection, project_id: &str, state: &Value) -> Result<Opti
     Ok(None)
 }
 
+/// Keeps a claimed lease alive while the agent pane it started still has a running
+/// session. The pane records its lease as `schedulerLeaseId` in its node data.
+///
+/// The WebView also heartbeats, but it is not a reliable witness: a reload gives it
+/// a new owner id, and a hidden window throttles its timers. Either let a lease
+/// expire under a working agent, which freed the slot and let the scheduler start
+/// more agents than the concurrency limit. The core owns the sessions, so it
+/// decides whether a lease's work is still alive.
+fn extend_leases_with_live_sessions(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE ops_task_leases SET expires_at = ?1
+         WHERE state = 'claimed'
+           AND EXISTS (
+             SELECT 1 FROM nodes n
+             JOIN sessions s ON s.node_id = n.id
+             WHERE n.canvas_id = ops_task_leases.canvas_id
+               AND json_extract(n.data_json, '$.schedulerLeaseId') = ops_task_leases.id
+               AND s.status = 'running'
+           )",
+        params![timestamp_after(CLAIMED_LEASE_SECONDS)],
+    )?;
+    Ok(())
+}
+
 fn expire_ops_leases(db: &Connection) -> Result<()> {
+    extend_leases_with_live_sessions(db)?;
     db.execute(
         "UPDATE ops_task_leases SET state = 'expired', finished_at = ?1
          WHERE state IN ('pending', 'claimed') AND expires_at <= ?1",

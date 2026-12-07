@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type { CoreCommands, UntypedCoreCommand } from "./generated/core";
 import type {
   AgentImageAttachment,
   CoreConnection,
@@ -33,9 +34,20 @@ export async function connectCore(
   return { ...connection, ...handshake };
 }
 
+/**
+ * Calls a core command. Commands declared in the core's `typed_commands.rs` have
+ * their payload and response checked against the generated `CoreCommands` map;
+ * the rest take a JSON payload and trust the caller's `T`. Either way the command
+ * name must be one the core dispatches.
+ */
+export function callCore<K extends keyof CoreCommands>(
+  command: K,
+  payload: CoreCommands[K]["request"],
+): Promise<CoreCommands[K]["response"]>;
+export function callCore<T>(command: UntypedCoreCommand, payload: JsonObject): Promise<T>;
 export async function callCore<T>(
   command: string,
-  payload: JsonObject,
+  payload: unknown,
 ): Promise<T> {
   const requestJson = JSON.stringify({
     id: `web-${Date.now()}-${++requestSequence}`,

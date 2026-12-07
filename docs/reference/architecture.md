@@ -31,7 +31,8 @@ await callCore("core_handshake", { supportedVersions: [2, 1] });
 ```
 
 `events` is a Tauri `Channel<CoreEventEnvelope>`. One channel carries every push
-notification for the lifetime of the WebView. `core_connect` returns:
+notification for the lifetime of the WebView. The host writes each envelope to the
+channel as already-serialized JSON, so an event is encoded once on its way out. `core_connect` returns:
 
 ```ts
 interface CoreConnection {
@@ -77,6 +78,10 @@ Response shape (`CoreResponse`):
 }
 ```
 
+The host runs each call on Tauri's blocking pool. Core commands do synchronous SQLite,
+Git, and process work, and must not occupy the async runtime that also services the
+event channel.
+
 `callCore` throws `CoreCommandError` carrying `code` and `message` when `ok` is false, so
 callers get a typed failure rather than a sentinel. Serialization failure in the core
 still returns well-formed JSON with `ok: false` — the transport never emits garbage.
@@ -98,6 +103,40 @@ It is a flat `match` grouped by command prefix:
 | `settings_*`, `state_backup_export` | preferences and durable state |
 | `updater_*` | check, download, recovery |
 
+### Generated types and typed commands
+
+The WebView does not hand-write the shapes that cross this boundary. The Rust wire
+types derive `ts_rs::TS` under `cfg(test)`, and
+`crates/wheeljack-core/src/tests/bindings.rs` renders them into the checked-in
+`apps/desktop/src/generated/core.ts`. That test fails when the file is stale;
+regenerate it with:
+
+```sh
+WHEELJACK_UPDATE_BINDINGS=1 cargo test -p wheeljack-core typescript_bindings
+```
+
+`types.ts` aliases the generated types. Field names and optionality always come from
+Rust; the shell only narrows a field where it knows more than the wire type says, such
+as a `String` the core restricts to a few values. A field the core sends as `null` is
+typed `T | null`, not `T | undefined`: convert at the boundary rather than widening
+shell-owned state.
+
+`callCore` is typed from the same file:
+
+- `UntypedCoreCommand` is every command name `Core::dispatch` matches, so a misspelt
+  command does not compile.
+- `CoreCommands` maps each command declared in `typed_commands.rs` to its request and
+  response types. One line there produces both the dispatch arm and the TypeScript
+  signature:
+
+  ```rust
+  "terminal_search" => terminal_search(TerminalSearchRequest) -> TerminalSearchResult;
+  ```
+
+Most commands are still untyped: they take a JSON payload and trust the caller's
+`callCore<T>`. Move a command over by giving its handler a request struct and a typed
+return value, deleting its arm from the untyped `match`, and adding the line above.
+
 ### Events — core to WebView
 
 The core pushes over the `Channel` opened by `core_connect`:
@@ -117,10 +156,17 @@ Event names currently emitted:
 | Event | Meaning |
 | --- | --- |
 | `core:ready` | core finished startup, including any database migration |
-| `pty:data` | terminal output for a session |
+| `pty:data` | a session produced output; carries `sessionId` and `seq` only, never the bytes |
+| `terminal:frame` | a `TerminalFrame` for a session: full rows, or only the rows that changed |
 | `pty:exit` | a session ended; `payload.transient` distinguishes an attached-terminal detach from a process exit |
 | `agent:control` | an agent requested an autonomous action needing policy evaluation |
 | `updater:progress` | download progress |
+
+`terminal:frame` is the hot path, at up to one frame per session every 17 ms. The core
+serializes the frame once and hands the JSON to `EventSink::emit_json`, which the host
+splices into the envelope without parsing it again. `pty:data` is only a "there is new
+output" signal for history views; raw PTY bytes stay in the core, which feeds the
+emulator first and writes the transcript on a separate writer thread.
 
 `sequence` is load-bearing. Structured agent parsing is debounced and asynchronous, so
 the shell compares `protocolSequence` before applying a parse result and drops anything
@@ -147,6 +193,8 @@ Shell ownership is split along runtime boundaries rather than concentrated entir
 | --- | --- |
 | `state/workspaceStore.ts` | projects, canvases, nodes, layout, and focused pane |
 | `state/runtimesStore.ts` | live terminal and structured-agent runtimes |
+| `state/terminalFrames.ts` | each pane's accumulated terminal screen, outside React |
+| `state/paneCommands.ts` | one-shot shell-to-pane commands such as "open find" |
 | `state/opsStore.ts` | current Plan/Ops document state |
 | `WorkspaceRuntimeSurface.tsx` | split layout, panes, and terminal/chat presentation; lazy-loaded by `App.tsx` |
 | `SettingsSurface.tsx`, `OpsSurface.tsx` | lazy-loaded settings and Plan/Run surfaces |
@@ -155,6 +203,12 @@ Shell ownership is split along runtime boundaries rather than concentrated entir
 
 The extraction is deliberately incremental: `App.tsx` is still the shell coordinator,
 but it no longer owns duplicate React state for workspace, runtime, or Ops data.
+
+**Terminal frames stay out of React.** A frame is applied to the pane's screen in
+`state/terminalFrames.ts` and delivered straight to the mounted `TerminalSurface`, which
+paints it. Frames never write to `runtimesStore`: doing so re-rendered the whole shell per
+frame, and because frames are row deltas, any update React batched away left stale rows
+on screen. A frame touches the runtime store only when it changes a pane's status.
 
 **Agent chat boundary.** Agent transcript rendering and composer-local state live in
 `src/AgentChat.tsx`; model discovery and caching live in `src/agentModels.ts`. `Pane`
@@ -184,6 +238,19 @@ shadow copies and must not become writable mirrors.
 inside synchronous handlers; refs assigned during render are fresh but make the render
 impure. Prefer a store over adding either.
 
+### Scheduler leases
+
+The core decides which Plan tasks run. Its scheduler thread offers a task as a `pending`
+lease (`ops:scheduler-lease`); the WebView claims it, starts the agent pane, and records
+the lease id on that pane as `schedulerLeaseId`. From then on the core keeps the lease
+alive for as long as that pane has a running session, and expires it once the session
+has ended and no heartbeat arrives.
+
+The WebView still heartbeats and reports the outcome, but it is not what holds the
+concurrency limit. A reload gives it a new owner id and a hidden window throttles its
+timers; either used to let a lease expire under a working agent, which freed the slot
+and started one agent more than the limit allowed.
+
 ## Pure logic modules
 
 These are dependency-free, individually tested, and should be reused rather than
@@ -194,11 +261,16 @@ reimplemented inside a component:
 | `agentRuntime.ts` | agent status transitions, message reconciliation, capabilities |
 | `agentComposition.ts` | durable per-agent drafts, attachments, and scroll state |
 | `opsOrchestration.ts` | Plan/Ops scheduling, persistence, and conflict decisions |
+| `opsCoordination.ts` | Plan transitions driven by agents: coordination events, pause and orchestration actions |
 | `opsPresence.ts`, `opsFloor.ts`, `opsRunGraph.ts`, `opsTimeline.ts` | Plan board derivation |
 | `attention.ts` | inbox / pending-interaction derivation |
 | `splitTree.ts` | recursive pane split tree |
 | `agentFileMentions.ts` | `@`-mention parsing in the composer |
-| `terminalFrame.ts` | terminal cell buffer and frame application |
+| `terminalFrame.ts` | terminal cell buffer, frame application, palette, word and URL lookup |
+| `agentSettings.ts` | agent profiles, launch arguments, and autonomy policy from saved settings |
+| `agentProposals.ts` | parsers for the structured proposals agents emit in replies |
+| `uiPreferences.ts` | preference normalisation and theme resolution |
+| `useTerminalMetrics.ts` | diagnostics-footer samples, kept in refs and summarised on a throttle |
 | `shortcuts.ts`, `theme.ts`, `themeImport.ts` | bindings and theming |
 
 ## Terminal rendering
@@ -209,6 +281,21 @@ owns selection, IME composition, and key encoding. The canvas is `aria-hidden` w
 focusable textarea mirror alongside it, and the host element carries
 `role="application"` with `aria-label="Terminal session"`.
 
+Painting is imperative. The surface subscribes to its pane's screen, repaints only the
+rows a delta frame names, and coalesces bursts to one paint per animation frame. Theme
+colours are resolved once per theme change rather than per cell. The screen-reader text
+mirror and the `data-*` attributes the smoke harness reads are updated on a 120 ms
+throttle, not per frame.
+
+Selections and find marks are addressed by absolute scrollback line (0 is the oldest
+retained line), so they stay attached to their text while the viewport scrolls.
+Scrollback search runs in the core (`terminal_search`) against the emulator grid, one grid
+row at a time; text that soft-wraps across two rows is not matched as one string.
+
+Child processes are told what they are running in: `TERM=xterm-256color` (not on
+Windows), `COLORTERM=truecolor`, `TERM_PROGRAM=wheeljack`, and `TERM_PROGRAM_VERSION`.
+An adapter's own environment overrides these.
+
 ## Testing
 
 | Suite | What it covers |
@@ -216,6 +303,8 @@ focusable textarea mirror alongside it, and the host element carries
 | `src/*.test.ts` | pure logic modules |
 | `src/*.test.tsx` | rendered behaviour via `@testing-library/react` under jsdom |
 | `src/sourceContract.test.ts` | invariants with no runtime surface, asserted against raw source text |
+| `src/coreCommands.test.ts` | compile-time expectations for `callCore`: unknown commands and wrong payloads must not type-check |
+| `crates/wheeljack-core/src/tests/bindings.rs` | the generated TypeScript wire types match the Rust types |
 
 `sourceContract.test.ts` is a lint, not a behaviour suite. It pins file layout as well as
 behaviour, so a rename or an extraction fails it while behaviour is unchanged. Do not add

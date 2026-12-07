@@ -1,4 +1,4 @@
-import { lazy, Suspense, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AgentChat } from "./AgentChat";
 import { botSnapshotFromNode, effectivePaneAgentProfile } from "./bots";
@@ -6,6 +6,7 @@ import { agentCompositionFromNode, type AgentCompositionState } from "./agentCom
 import { PaneAgentMenuItems, type TerminalAgentContext } from "./PaneAgentMenuItems";
 import { ProviderMark } from "./ProviderMark";
 import { RunStateBadge } from "./RunStateBadge";
+import { TerminalSearch } from "./TerminalSearch";
 import { TerminalSurface } from "./TerminalSurface";
 import { Button } from "./components/ui/button";
 import { Checkbox } from "./components/ui/checkbox";
@@ -27,6 +28,8 @@ import { Columns2, Maximize2, MonitorCog, MoreHorizontal, Plus, X } from "./Sarg
 import { isRoutineWorkingState } from "./runState";
 import { paneDropPosition } from "./paneDrop";
 import { formatShortcut, matchesShortcut, type ShortcutBindings } from "./shortcuts";
+import { subscribePaneCommands } from "./state/paneCommands";
+import { currentTerminalScreen } from "./state/terminalFrames";
 import { pasteData } from "./terminalFrame";
 import { useEventCallback } from "./useEventCallback";
 import type {
@@ -40,6 +43,7 @@ import type {
   PromptDelivery,
   SplitAxis,
   SplitNode,
+  TerminalSearchMatch,
 } from "./types";
 
 const BrowserPane = lazy(() => import("./BrowserPane"));
@@ -332,6 +336,26 @@ function Pane({
 }) {
   const [contextOnTerminal, setContextOnTerminal] = useState(false);
   const [contextSelection, setContextSelection] = useState("");
+  const openTerminalLink = useEventCallback((url: string) => {
+    void invoke("open_external_url", { url }).catch(() => undefined);
+  });
+  const paneRef = useRef<HTMLElement | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchMatches, setSearchMatches] = useState<{ matches: TerminalSearchMatch[]; active: number }>();
+  // Find works on the terminal the pane is showing: a shell, or an agent's attached terminal.
+  const searchSessionId = runtime && (runtime.structured ? (chatView ? undefined : runtime.terminalSessionId) : runtime.sessionId);
+  const searchVisible = searchOpen && Boolean(searchSessionId);
+  useEffect(() => subscribePaneCommands(node.id, (command) => {
+    if (command === "terminal.find") setSearchOpen(true);
+  }), [node.id]);
+  const publishSearchMatches = useCallback((matches: TerminalSearchMatch[], active: number) => {
+    setSearchMatches(matches.length ? { matches, active } : undefined);
+  }, []);
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchMatches(undefined);
+    paneRef.current?.querySelector<HTMLTextAreaElement>(".terminal-input")?.focus({ preventScroll: true });
+  }, []);
   const bot = botSnapshotFromNode(node.data);
   const promptAgent = useEventCallback(onPrompt);
   const respondToAgent = useEventCallback(onRespond);
@@ -388,6 +412,7 @@ function Pane({
     <ContextMenu>
       <ContextMenuTrigger asChild>
         <article
+          ref={paneRef}
           className={`pane ${focused ? "focused" : ""}`}
           data-pane-id={node.id}
           data-runtime-status={runtime?.status}
@@ -500,13 +525,13 @@ function Pane({
         </div>}
       </header>
       <div className="pane-content">
+        {searchVisible && searchSessionId && <TerminalSearch frameKey={node.id} sessionId={searchSessionId} onMatches={publishSearchMatches} onViewport={onViewport} onClose={closeSearch} />}
         {runtime?.structured ? (chatView || !runtime.terminalSessionId ? (
           <AgentChat autoFocusComposer={focused && runtime.status === "ready"} runtime={runtime} projectRoot={projectRoot} agentAccess={agentAccess} agentProfile={agentProfile} shortcuts={shortcuts} composition={agentCompositionFromNode(node.data)} onCompositionChange={onAgentComposition} onPrompt={promptAgent} onPromptEdit={onPromptEdit} onPromptRetry={onPromptRetry} onPromptCancel={onPromptCancel} onRespond={respondToAgent} onCancel={cancelAgent} onLoadOlderHistory={loadOlderAgentHistory} onAgentAccess={changeAgentAccess} onAgentProfile={changeAgentProfile} onRepair={repairAgent} onResume={resumeAgent} />
         ) : (
           <TerminalSurface
             active={focused}
-            frame={runtime.frame}
-            frameReceivedAt={runtime.frameReceivedAt}
+            frameKey={node.id}
             fallbackText="Connecting to OpenCode terminal…"
             onWrite={onWrite}
             onResize={onResize}
@@ -514,12 +539,14 @@ function Pane({
             onPaint={onPaint}
             onResizePaint={onResizePaint}
             onContextMenuSelection={setContextSelection}
+            onOpenLink={openTerminalLink}
+            highlights={searchVisible ? searchMatches?.matches : undefined}
+            activeHighlight={searchVisible ? searchMatches?.active : undefined}
           />
         )) : runtime ? (
           <TerminalSurface
             active={focused}
-            frame={runtime.frame}
-            frameReceivedAt={runtime.frameReceivedAt}
+            frameKey={node.id}
             fallbackText={runtime.transcript || "Session ready."}
             onWrite={onWrite}
             onResize={onResize}
@@ -527,6 +554,9 @@ function Pane({
             onPaint={onPaint}
             onResizePaint={onResizePaint}
             onContextMenuSelection={setContextSelection}
+            onOpenLink={openTerminalLink}
+            highlights={searchVisible ? searchMatches?.matches : undefined}
+            activeHighlight={searchVisible ? searchMatches?.active : undefined}
           />
         ) : <DataPane node={node} shortcuts={shortcuts} projectId={projectId} projectRoot={projectRoot} onSave={onSaveData} />}
       </div>
@@ -535,7 +565,7 @@ function Pane({
       <ContextMenuContent className="min-w-52">
         {contextOnTerminal && <>
           {contextSelection && <ContextMenuItem onSelect={() => void navigator.clipboard.writeText(contextSelection)}>Copy<ContextMenuShortcut>{formatShortcut("CommandOrControl+C")}</ContextMenuShortcut></ContextMenuItem>}
-          <ContextMenuItem onSelect={() => void navigator.clipboard.readText().then((text) => text && onWrite(pasteData(text, runtime?.frame?.bracketedPaste ?? false))).catch(() => undefined)}>Paste<ContextMenuShortcut>{formatShortcut("CommandOrControl+V")}</ContextMenuShortcut></ContextMenuItem>
+          <ContextMenuItem onSelect={() => void navigator.clipboard.readText().then((text) => text && onWrite(pasteData(text, currentTerminalScreen(node.id)?.buffer.frame.bracketedPaste ?? false))).catch(() => undefined)}>Paste<ContextMenuShortcut>{formatShortcut("CommandOrControl+V")}</ContextMenuShortcut></ContextMenuItem>
           <ContextMenuSeparator />
         </>}
         {runtime?.structured && <>

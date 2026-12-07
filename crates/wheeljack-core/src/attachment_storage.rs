@@ -9,6 +9,7 @@ use std::{
 };
 
 #[derive(Debug, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AttachmentStorageStatus {
     pub(crate) file_count: usize,

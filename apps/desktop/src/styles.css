@@ -1680,7 +1680,11 @@ html[data-dragging-pane] { cursor: grabbing; user-select: none; }
 .pane-status.ready, .pane-status.completed { background: #87afff; }
 .pane-status.failed { background: var(--destructive); }
 .pane-status.wj-run-state, .pane-status.wj-run-state.running, .pane-status.wj-run-state.ready, .pane-status.wj-run-state.completed, .pane-status.wj-run-state.failed { width: 16px; height: 16px; border-radius: 5px; background: transparent; }
-.pane-content { min-width: 0; min-height: 0; overflow: hidden; }
+.pane-content { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+.terminal-search { position: absolute; top: 8px; right: 12px; z-index: 2; display: flex; align-items: center; gap: 4px; max-width: calc(100% - 24px); padding: 4px 4px 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-md, 8px); background: var(--popover); color: var(--popover-foreground); box-shadow: 0 6px 20px rgb(0 0 0 / 28%); }
+.terminal-search > svg { flex: none; width: 14px; height: 14px; opacity: .7; }
+.terminal-search input { width: 180px; min-width: 60px; height: 24px; padding: 0 6px; font-size: 12px; }
+.terminal-search small { flex: none; min-width: 64px; color: var(--muted-foreground); font-size: 11px; text-align: right; white-space: nowrap; }
 .terminal { position: relative; width: 100%; height: 100%; overflow: hidden; background: var(--terminal); cursor: text; }
 .terminal:focus-within { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ring) 46%, transparent); }
 .terminal canvas { display: block; width: 100%; height: 100%; }

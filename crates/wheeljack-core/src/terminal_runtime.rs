@@ -239,6 +239,7 @@ pub(crate) struct StructuredAgentSessionHandle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StructuredTerminationReason {
     Completed,
@@ -352,6 +353,7 @@ impl StructuredProtocol {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StructuredDriverCapabilities {
     pub(crate) cancel: bool,
@@ -570,6 +572,7 @@ pub(crate) struct StructuredProtocolDriver {
 const AGENT_RESUME_CURSOR_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentResumeCursor {
     pub(crate) version: u32,
@@ -639,6 +642,7 @@ impl StructuredSseDriver {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SpawnSessionRequest {
     pub(crate) node_id: Option<String>,
@@ -661,11 +665,13 @@ pub(crate) struct ResolvedPtyCommand {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionDto {
     pub(crate) id: String,
     pub(crate) node_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) node_title: Option<String>,
     pub(crate) adapter_id: String,
     pub(crate) cwd: String,
@@ -673,16 +679,21 @@ pub(crate) struct SessionDto {
     pub(crate) intent: String,
     pub(crate) started_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) driver: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) capabilities: Option<StructuredDriverCapabilities>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) runtime_instance_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StructuredAgentSpawnRequest {
     pub(crate) node_id: String,
@@ -731,6 +742,7 @@ fn default_session_intent() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StructuredAgentLineEvent {
     pub(crate) session_id: String,
@@ -743,6 +755,7 @@ pub(crate) struct StructuredAgentLineEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StructuredAgentExitEvent {
     pub(crate) session_id: String,
@@ -753,10 +766,12 @@ pub(crate) struct StructuredAgentExitEvent {
     pub(crate) runtime_instance_id: String,
     pub(crate) incomplete_turn: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) termination_reason: Option<StructuredTerminationReason>,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StructuredAgentProtocolUpdateEvent {
     pub(crate) session_id: String,
@@ -771,6 +786,7 @@ pub(crate) struct StructuredAgentProtocolUpdateEvent {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentProtocolParseRequest {
     pub(crate) adapter_id: String,
@@ -795,6 +811,7 @@ pub(crate) struct AgentProtocolParseRequest {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentProtocolEventDto {
     #[serde(rename = "type")]
@@ -802,30 +819,42 @@ pub(crate) struct AgentProtocolEventDto {
     pub(crate) adapter_id: String,
     pub(crate) sequence: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) part_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) message_role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) interaction_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) interaction_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) choices: Option<Vec<AgentInteractionChoiceDto>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) images: Option<Vec<AgentChatImageDto>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) raw: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentChatMessageDto {
     pub(crate) id: String,
@@ -835,31 +864,40 @@ pub(crate) struct AgentChatMessageDto {
     pub(crate) raw_index_start: usize,
     pub(crate) raw_index_end: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) streaming: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) interaction_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) interaction_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) choices: Option<Vec<AgentInteractionChoiceDto>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) images: Option<Vec<AgentChatImageDto>>,
     #[serde(skip)]
     pub(crate) source_message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentInteractionChoiceDto {
     pub(crate) id: String,
     pub(crate) label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentChatImageDto {
     pub(crate) path: String,
@@ -868,6 +906,7 @@ pub(crate) struct AgentChatImageDto {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BentoLayoutRequest {
     pub(crate) nodes: Vec<BentoLayoutNode>,
@@ -875,6 +914,7 @@ pub(crate) struct BentoLayoutRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BentoLayoutNode {
     pub(crate) id: String,
@@ -887,12 +927,14 @@ pub(crate) struct BentoLayoutNode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct BentoViewport {
     pub(crate) width: f64,
     pub(crate) height: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BentoLayoutResponse {
     pub(crate) nodes: Vec<String>,
@@ -902,6 +944,7 @@ pub(crate) struct BentoLayoutResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BentoPlacementDto {
     pub(crate) column: usize,
@@ -981,6 +1024,79 @@ impl TerminalModel {
 
     pub(crate) fn snapshot(&self) -> TerminalFrame {
         self.build_frame(None, false)
+    }
+
+    /// Finds `query` across the scrollback and the live screen.
+    ///
+    /// Match lines are absolute: 0 is the oldest retained scrollback line, so a
+    /// match stays addressable while the viewport scrolls. Each grid row is searched
+    /// on its own, so text that soft-wraps across two rows is not matched as one.
+    pub(crate) fn search(&self, query: &str, case_sensitive: bool) -> TerminalSearchResult {
+        let grid = self.term.grid();
+        let history = grid.total_lines().saturating_sub(grid.screen_lines());
+        let fold = |character: char| {
+            if case_sensitive {
+                character
+            } else {
+                character.to_lowercase().next().unwrap_or(character)
+            }
+        };
+        let needle = query
+            .chars()
+            .take(MAX_TERMINAL_SEARCH_QUERY_CHARS)
+            .map(fold)
+            .collect::<Vec<_>>();
+        let mut result = TerminalSearchResult {
+            session_id: self.session_id.clone(),
+            matches: Vec::new(),
+            truncated: false,
+            scrollback_line_count: history,
+            rows: self.rows,
+        };
+        if needle.is_empty() || needle.iter().all(|character| character.is_whitespace()) {
+            return result;
+        }
+        let mut text = Vec::<char>::with_capacity(grid.columns());
+        let mut columns = Vec::<u16>::with_capacity(grid.columns());
+        'lines: for line in 0..grid.total_lines() {
+            let row = &grid[Line(line as i32 - history as i32)];
+            text.clear();
+            columns.clear();
+            for column in 0..grid.columns() {
+                let cell = &row[Column(column)];
+                // Spacer cells are the second half of a wide character, not text.
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                text.push(fold(cell.c));
+                columns.push(column as u16);
+            }
+            let mut start = 0;
+            while start + needle.len() <= text.len() {
+                if text[start..start + needle.len()] != needle[..] {
+                    start += 1;
+                    continue;
+                }
+                if result.matches.len() == MAX_TERMINAL_SEARCH_MATCHES {
+                    result.truncated = true;
+                    break 'lines;
+                }
+                let last = columns[start + needle.len() - 1];
+                let wide = row[Column(usize::from(last))]
+                    .flags
+                    .contains(Flags::WIDE_CHAR);
+                result.matches.push(TerminalSearchMatch {
+                    line,
+                    start_col: columns[start],
+                    end_col: if wide { last.saturating_add(1) } else { last },
+                });
+                start += needle.len();
+            }
+        }
+        result
     }
 
     pub(crate) fn snapshot_and_reset_damage(&mut self) -> TerminalFrame {
@@ -1136,6 +1252,26 @@ impl TerminalModel {
     }
 }
 
+/// Environment that tells programs what the wheeljack terminal can do.
+///
+/// A desktop app launched from the Dock or Start menu inherits no `TERM`, so
+/// without this shells report a dumb terminal: no colour, and `clear`, `less`, and
+/// full-screen programs refuse to run. The emulator is `alacritty_terminal`, which
+/// implements the xterm-256color feature set with 24-bit colour.
+pub(crate) fn terminal_identity_env(version: &str) -> Vec<(&'static str, String)> {
+    let mut env = vec![
+        ("COLORTERM", "truecolor".to_string()),
+        ("TERM_PROGRAM", "wheeljack".to_string()),
+        ("TERM_PROGRAM_VERSION", version.to_string()),
+    ];
+    // ConPTY translates for Windows console programs; a forced TERM there only
+    // confuses the Unix-flavoured tools that read it.
+    if !cfg!(windows) {
+        env.push(("TERM", "xterm-256color".to_string()));
+    }
+    env
+}
+
 pub(crate) fn lock_terminal_model(
     terminal: &Arc<Mutex<TerminalModel>>,
 ) -> MutexGuard<'_, TerminalModel> {
@@ -1199,6 +1335,7 @@ impl Dimensions for TerminalSize {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalFrame {
     pub(crate) session_id: String,
@@ -1227,16 +1364,45 @@ pub(crate) struct TerminalFrame {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) dirty_rows: Vec<TerminalRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub(crate) metrics: Option<TerminalFrameMetrics>,
 }
 
+const MAX_TERMINAL_SEARCH_MATCHES: usize = 2000;
+const MAX_TERMINAL_SEARCH_QUERY_CHARS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TerminalSearchMatch {
+    /// Absolute line; 0 is the oldest retained scrollback line.
+    pub(crate) line: usize,
+    pub(crate) start_col: u16,
+    /// Inclusive.
+    pub(crate) end_col: u16,
+}
+
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TerminalSearchResult {
+    pub(crate) session_id: String,
+    pub(crate) matches: Vec<TerminalSearchMatch>,
+    /// True when the scrollback held more matches than are returned.
+    pub(crate) truncated: bool,
+    pub(crate) scrollback_line_count: usize,
+    pub(crate) rows: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalFrameMetrics {
     pub(crate) frame_build_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalCursor {
     pub(crate) row: i32,
@@ -1247,6 +1413,7 @@ pub(crate) struct TerminalCursor {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalRow {
     pub(crate) index: u16,
@@ -1254,6 +1421,7 @@ pub(crate) struct TerminalRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalRun {
     pub(crate) column: u16,
@@ -1264,6 +1432,7 @@ pub(crate) struct TerminalRun {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalStyle {
     pub(crate) fg: String,
@@ -1303,12 +1472,13 @@ pub(crate) fn spawn_pty_reader(
     thread::spawn(move || {
         let (frame_tx, frame_worker) =
             spawn_terminal_frame_coalescer_worker(terminal.clone(), events.clone());
-        let db = persist
-            .then(|| open_app_connection(&db_path).ok())
-            .flatten();
+        // Persistence runs on its own batching worker. Committing each read here
+        // put an fsync between the shell's output and the frame that shows it.
+        let transcript = persist.then(|| {
+            SessionTranscriptWriter::new(db_path.clone(), session_id.clone(), events.clone())
+        });
         let mut seq = 0_u64;
         let mut buffer = vec![0_u8; 16 * 1024];
-        let mut last_retention_prune = Instant::now();
         loop {
             if cancel.load(Ordering::SeqCst) {
                 break;
@@ -1316,45 +1486,26 @@ pub(crate) fn spawn_pty_reader(
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let data = buffer[..n].to_vec();
-                    if contains_coordination_prompt_bytes(&data) {
+                    let data = &buffer[..n];
+                    if contains_coordination_prompt_bytes(data) {
                         continue;
                     }
                     seq += 1;
-                    if let Some(db) = db.as_ref() {
-                        let enforce_retention =
-                            last_retention_prune.elapsed() >= SESSION_TRANSCRIPT_PRUNE_INTERVAL;
-                        if persist_session_stream_chunk_with_retention(
-                            db,
-                            &session_id,
-                            seq,
-                            "pty",
-                            &data,
-                            enforce_retention,
-                        )
-                        .is_ok()
-                            && enforce_retention
-                        {
-                            last_retention_prune = Instant::now();
-                        }
-                    }
-                    events.emit(
-                        "pty:data",
-                        &json!({
-                            "sessionId": session_id,
-                            "seq": seq,
-                            "dataBase64": general_purpose::STANDARD.encode(&data)
-                        }),
-                    );
-                    lock_terminal_model(&terminal).feed_bytes(&data);
+                    lock_terminal_model(&terminal).feed_bytes(data);
                     let _ = frame_tx.send(());
+                    // The WebView renders from `terminal:frame`; this event only says
+                    // that the session produced output, so it carries no bytes.
+                    events.emit("pty:data", &json!({ "sessionId": session_id, "seq": seq }));
+                    if let Some(transcript) = transcript.as_ref() {
+                        transcript.push((seq, "pty".to_string(), data.to_vec()));
+                    }
                 }
                 Err(_) => break,
             }
         }
-        if let Some(db) = db.as_ref() {
-            let _ = prune_session_chunks_to_retention(db, &session_id);
-        }
+        // Dropping the writer flushes the tail and enforces retention before the
+        // session is reported as exited.
+        drop(transcript);
         drop(frame_tx);
         let _ = frame_worker.join();
     })
@@ -1576,6 +1727,10 @@ impl SessionTranscriptWriter {
                     return;
                 }
             };
+            // Transcripts are high-volume history, not authoritative state. In WAL
+            // mode NORMAL stays crash-consistent and only risks the newest batch on
+            // power loss, in exchange for not fsyncing every batch.
+            let _ = db.pragma_update(None, "synchronous", "NORMAL");
             let mut last_retention_prune = Instant::now();
             while let Ok(first) = receiver.recv() {
                 let mut pending = vec![first];
@@ -1602,7 +1757,7 @@ impl SessionTranscriptWriter {
                         }
                         Err(error) if attempt == 2 => events.emit(
                             "history:persistence-error",
-                            &json!({ "sessionId": session_id, "message": format!("Could not save agent output: {error:#}") }),
+                            &json!({ "sessionId": session_id, "message": format!("Could not save session output: {error:#}") }),
                         ),
                         Err(_) => thread::sleep(Duration::from_millis(25)),
                     }
@@ -3889,8 +4044,8 @@ pub(crate) fn structured_write_prompt(stdin: &Arc<Mutex<ChildStdin>>, prompt: &s
 }
 
 pub(crate) fn emit_terminal_frame(events: &dyn EventSink, frame: TerminalFrame) {
-    if let Ok(payload) = serde_json::to_value(frame) {
-        events.emit("terminal:frame", &payload);
+    if let Ok(payload) = serde_json::to_string(&frame) {
+        events.emit_json("terminal:frame", &payload);
     }
 }
 

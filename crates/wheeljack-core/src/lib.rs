@@ -63,6 +63,7 @@ mod startup_recovery;
 mod state_backup;
 mod terminal_nodes;
 mod terminal_runtime;
+mod typed_commands;
 mod updater;
 mod usage;
 use adapter_updates::{discover_adapter_updates, execute_adapter_update, AdapterUpdatePlan};
@@ -152,13 +153,16 @@ use startup_recovery::{begin_startup_run, StartupRecoveryState, StartupRunGuard}
 use terminal_nodes::*;
 use terminal_runtime::*;
 #[cfg(test)]
+use updater::parse_codesign_team_identifier;
+use updater::{
+    build_signer, current_updater_platform, download_update_file, downloaded_update_path,
+    enclosing_app_bundle, enforce_update_publisher, get_json, get_text, no_update_status,
+    update_file_name, update_status_for_release, validate_update_archive_name,
+    verify_update_signature, BuildSigner,
+};
+#[cfg(test)]
 use updater::{
     compare_versions, parse_sha256_sidecar, sha256_hex, validate_download_url, verify_sha256,
-};
-use updater::{
-    current_updater_platform, download_update_file, downloaded_update_path, get_json, get_text,
-    no_update_status, update_file_name, update_status_for_release, validate_update_archive_name,
-    verify_update_signature,
 };
 use usage::{
     clear_usage_data, ingest_agent_usage_line, query_usage_dashboard,
@@ -187,6 +191,17 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub trait EventSink: Send + Sync {
     fn emit(&self, event: &str, payload: &Value);
+
+    /// Emits a payload that is already serialized JSON.
+    ///
+    /// High-frequency streams such as `terminal:frame` serialize once and hand the
+    /// text to the transport, instead of building a `Value` tree that the transport
+    /// serializes again. Sinks that need structured access keep this default.
+    fn emit_json(&self, event: &str, payload_json: &str) {
+        if let Ok(payload) = serde_json::from_str::<Value>(payload_json) {
+            self.emit(event, &payload);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -232,23 +247,35 @@ impl EventGate {
     }
 }
 
+impl EventGate {
+    /// Registers an in-flight emission, or returns `None` once the gate is closed.
+    fn enter(&self) -> Option<EventEmissionGuard<'_>> {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.enabled.load(Ordering::SeqCst) {
+            return None;
+        }
+        *in_flight += 1;
+        Some(EventEmissionGuard { gate: self })
+    }
+}
+
 impl EventSink for EventGate {
     fn emit(&self, event: &str, payload: &Value) {
-        if !self.enabled.load(Ordering::SeqCst) {
-            return;
+        if let Some(_guard) = self.enter() {
+            self.inner.emit(event, payload);
         }
-        {
-            let mut in_flight = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if !self.enabled.load(Ordering::SeqCst) {
-                return;
-            }
-            *in_flight += 1;
+    }
+
+    fn emit_json(&self, event: &str, payload_json: &str) {
+        if let Some(_guard) = self.enter() {
+            self.inner.emit_json(event, payload_json);
         }
-        let _guard = EventEmissionGuard { gate: self };
-        self.inner.emit(event, payload);
     }
 }
 
@@ -474,6 +501,16 @@ impl EventSink for NotificationEventSink {
         };
         if self.notifications_enabled() && !self.rate_limited(&notification) {
             self.inner.emit("notification:show", &notification);
+        }
+    }
+
+    fn emit_json(&self, event: &str, payload_json: &str) {
+        // Pre-serialized payloads are stream data. Anything that can raise a
+        // notification needs the structured path so its fields can be read.
+        if matches!(event, "terminal:frame") {
+            self.inner.emit_json(event, payload_json);
+        } else if let Ok(payload) = serde_json::from_str::<Value>(payload_json) {
+            self.emit(event, &payload);
         }
     }
 }
@@ -1076,6 +1113,11 @@ impl Core {
     }
 
     fn dispatch(&self, command: &str, payload: Value) -> std::result::Result<Value, CommandError> {
+        // Typed commands are declared in `typed_commands.rs`; the rest follow.
+        let payload = match self.dispatch_typed(command, payload) {
+            Ok(result) => return result,
+            Err(payload) => payload,
+        };
         match command {
             "core_handshake" => self.core_handshake(payload),
             "system_diagnostics_run" => self.system_diagnostics_run().map_err(CommandError::failed),
@@ -1102,31 +1144,9 @@ impl Core {
             "adapter_set_enabled" => self
                 .adapter_set_enabled(payload)
                 .map_err(CommandError::failed),
-            "canvas_get" => self.canvas_get(payload).map_err(CommandError::failed),
-            "canvas_list_project" => self
-                .canvas_list_project(payload)
-                .map_err(CommandError::failed),
             "canvas_apply_patch" => self
                 .canvas_apply_patch(payload)
                 .map_err(CommandError::failed),
-            "canvas_upsert_node" => self
-                .canvas_upsert_node(payload)
-                .map_err(CommandError::failed),
-            "canvas_layout_get" => self
-                .canvas_layout_get(payload)
-                .map_err(CommandError::failed),
-            "canvas_layout_save" => self
-                .canvas_layout_save(payload)
-                .map_err(CommandError::failed),
-            "canvas_create_project" => self
-                .canvas_create_project(payload)
-                .map_err(CommandError::failed),
-            "canvas_reset_project" => self
-                .canvas_reset_project(payload)
-                .map_err(CommandError::failed),
-            "canvas_delete" => self.canvas_delete(payload).map_err(CommandError::failed),
-            "canvas_rename" => self.canvas_rename(payload).map_err(CommandError::failed),
-            "canvas_set_theme" => self.canvas_set_theme(payload).map_err(CommandError::failed),
             "canvas_reorder_project" => self
                 .canvas_reorder_project(payload)
                 .map_err(CommandError::failed),
@@ -1154,15 +1174,9 @@ impl Core {
             "callsign_panel_input_route" => self
                 .callsign_panel_input_route(payload)
                 .map_err(CommandError::failed),
-            "project_list" => self.project_list().map_err(CommandError::failed),
             "bot_list" => self.bot_list(payload).map_err(CommandError::failed),
             "bot_upsert" => self.bot_upsert(payload).map_err(CommandError::failed),
             "bot_delete" => self.bot_delete(payload).map_err(CommandError::failed),
-            "project_get" => self.project_get(payload).map_err(CommandError::failed),
-            "project_open" => self.project_open(payload).map_err(CommandError::failed),
-            "project_update" => self.project_update(payload).map_err(CommandError::failed),
-            "project_relink" => self.project_relink(payload).map_err(CommandError::failed),
-            "project_remove" => self.project_remove(payload).map_err(CommandError::failed),
             "project_files_list" => self
                 .project_files_list(payload)
                 .map_err(CommandError::failed),
@@ -1183,26 +1197,6 @@ impl Core {
             "ops_project_state_save" => self
                 .ops_project_state_save(payload)
                 .map_err(CommandError::failed),
-            "ops_scheduler_configure" => self
-                .ops_scheduler_configure(payload)
-                .map_err(CommandError::failed),
-            "ops_scheduler_status" => self
-                .ops_scheduler_status(payload)
-                .map_err(CommandError::failed),
-            "ops_scheduler_claim" => self
-                .ops_scheduler_claim(payload)
-                .map_err(CommandError::failed),
-            "ops_scheduler_heartbeat" => self
-                .ops_scheduler_heartbeat(payload)
-                .map_err(CommandError::failed),
-            "ops_scheduler_finish" => self
-                .ops_scheduler_finish(payload)
-                .map_err(CommandError::failed),
-            "ops_scheduler_recover" => self
-                .ops_scheduler_recover(payload)
-                .map_err(CommandError::failed),
-            "git_status" => self.git_status(payload).map_err(CommandError::failed),
-            "git_diff" => self.git_diff(payload).map_err(CommandError::failed),
             "git_worktree_create" => self
                 .git_worktree_create(payload)
                 .map_err(CommandError::failed),
@@ -1338,20 +1332,12 @@ impl Core {
             "pty_spawn" => self.pty_spawn(payload).map_err(CommandError::failed),
             "pty_write" => self.pty_write(payload).map_err(CommandError::failed),
             "pty_resize" => self.pty_resize(payload).map_err(CommandError::failed),
-            "terminal_viewport" => self
-                .terminal_viewport(payload)
-                .map_err(CommandError::failed),
             "pty_kill" => self.pty_kill(payload).map_err(CommandError::failed),
-            "session_list" => self.session_list(payload).map_err(CommandError::failed),
             "session_statuses" => self.session_statuses(payload).map_err(CommandError::failed),
             "session_kill" => self.session_kill(payload).map_err(CommandError::failed),
             "session_transcript" => self
                 .session_transcript(payload)
                 .map_err(CommandError::failed),
-            "session_transcript_page" => self
-                .session_transcript_page(payload)
-                .map_err(CommandError::failed),
-            "session_search" => self.session_search(payload).map_err(CommandError::failed),
             "session_event_append" => self
                 .session_event_append(payload)
                 .map_err(CommandError::failed),
@@ -1769,7 +1755,7 @@ impl Core {
         Ok(serde_json::to_value(manifest)?)
     }
 
-    fn project_list(&self) -> Result<Value> {
+    fn project_list(&self, _request: NoRequest) -> Result<Vec<ProjectDto>> {
         let db = self.lock_db()?;
         let mut stmt = db.prepare(
             "SELECT id, name, path, icon, icon_color, agent_access
@@ -1793,8 +1779,7 @@ impl Core {
                 path_exists: git.path_exists,
             })
         })?;
-        let projects = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(serde_json::to_value(projects)?)
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn bot_list(&self, payload: Value) -> Result<Value> {
@@ -1818,10 +1803,10 @@ impl Core {
         Ok(json!({ "deleted": delete_bot(&db, bot_id)? }))
     }
 
-    fn project_get(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
+    fn project_get(&self, request: ProjectIdRequest) -> Result<ProjectDto> {
+        let project_id = required_field(&request.project_id, "projectId")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(load_project_dto(&db, project_id)?)?)
+        load_project_dto(&db, project_id)
     }
 
     fn project_files_list(&self, payload: Value) -> Result<Value> {
@@ -1893,12 +1878,8 @@ impl Core {
         )?)?)
     }
 
-    fn project_open(&self, payload: Value) -> Result<Value> {
-        let requested_path = payload
-            .get("path")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("project_open payload.path is required"))?;
-        let path = resolve_workspace_folder_path(requested_path)?;
+    fn project_open(&self, request: ProjectOpenRequest) -> Result<ProjectDto> {
+        let path = resolve_workspace_folder_path(&request.path)?;
         let path_string = path.to_string_lossy().to_string();
         let name = path
             .file_name()
@@ -1952,12 +1933,11 @@ impl Core {
              WHERE id = ?2",
             params![now(), project_id],
         )?;
-        Ok(serde_json::to_value(load_project_dto(&db, &project_id)?)?)
+        load_project_dto(&db, &project_id)
     }
 
-    fn project_update(&self, payload: Value) -> Result<Value> {
-        let project_value = payload.get("project").cloned().unwrap_or(payload);
-        let project = serde_json::from_value::<ProjectDto>(project_value)?;
+    fn project_update(&self, request: ProjectUpdateRequest) -> Result<ProjectDto> {
+        let project = request.project;
         if !matches!(
             project.icon.as_str(),
             "folder"
@@ -2007,12 +1987,12 @@ impl Core {
             "UPDATE projects SET name = ?1, path = ?2, icon = ?3, icon_color = ?4, agent_access = ?5, updated_at = ?6 WHERE id = ?7",
             params![project.name, project.path, project.icon, project.icon_color, project.agent_access, now(), project.id],
         )?;
-        Ok(serde_json::to_value(load_project_dto(&db, &project.id)?)?)
+        load_project_dto(&db, &project.id)
     }
 
-    fn project_relink(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
-        let requested_path = required_str(&payload, "path")?;
+    fn project_relink(&self, request: ProjectRelinkRequest) -> Result<ProjectDto> {
+        let project_id = required_field(&request.project_id, "projectId")?;
+        let requested_path = required_field(&request.path, "path")?;
         let path = resolve_workspace_folder_path(requested_path)?;
         let path_string = path.to_string_lossy().to_string();
         let db = self.lock_db()?;
@@ -2041,15 +2021,12 @@ impl Core {
              WHERE id = ?3",
             params![path_string, ts, project_id],
         )?;
-        Ok(serde_json::to_value(load_project_dto(&db, project_id)?)?)
+        load_project_dto(&db, project_id)
     }
 
-    fn project_remove(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
-        let delete_from_disk = payload
-            .get("deleteFromDisk")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    fn project_remove(&self, request: ProjectRemoveRequest) -> Result<ProjectRemoveDto> {
+        let project_id = required_field(&request.project_id, "projectId")?;
+        let delete_from_disk = request.delete_from_disk;
         let db = self.lock_db()?;
         let _project_path: String = db
             .query_row(
@@ -2080,11 +2057,11 @@ impl Core {
             "UPDATE projects SET archived_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![now(), project_id],
         )?;
-        Ok(json!({
-            "projectId": project_id,
-            "archived": true,
-            "deletedFromDisk": false
-        }))
+        Ok(ProjectRemoveDto {
+            project_id: project_id.to_string(),
+            archived: true,
+            deleted_from_disk: false,
+        })
     }
 
     fn ops_state_get(&self, payload: Value) -> Result<Value> {
@@ -2135,25 +2112,16 @@ impl Core {
         )?)?)
     }
 
-    fn ops_scheduler_configure(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
-        let canvas_id = required_str(&payload, "canvasId")?;
-        let enabled = payload
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let paused = payload
-            .get("paused")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let concurrency_limit = payload
-            .get("concurrencyLimit")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .clamp(1, 8) as u8;
-        let adapter_id = payload
-            .get("adapterId")
-            .and_then(Value::as_str)
+    fn ops_scheduler_configure(
+        &self,
+        request: OpsSchedulerConfigureRequest,
+    ) -> Result<OpsSchedulerConfig> {
+        let project_id = required_field(&request.project_id, "projectId")?;
+        let canvas_id = required_field(&request.canvas_id, "canvasId")?;
+        let concurrency_limit = request.concurrency_limit.unwrap_or(1).clamp(1, 8) as u8;
+        let adapter_id = request
+            .adapter_id
+            .as_deref()
             .filter(|value| !value.trim().is_empty());
         let db = self.lock_db()?;
         let canvas_project: String = db.query_row(
@@ -2164,79 +2132,72 @@ impl Core {
         if canvas_project != project_id {
             bail!("canvas does not belong to the requested project");
         }
-        let config = configure_ops_scheduler(
+        configure_ops_scheduler(
             &db,
             project_id,
             canvas_id,
-            enabled,
-            paused,
+            request.enabled,
+            request.paused,
             concurrency_limit,
             adapter_id,
-        )?;
-        Ok(serde_json::to_value(config)?)
+        )
     }
 
-    fn ops_scheduler_status(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
+    fn ops_scheduler_status(
+        &self,
+        request: OpsSchedulerProjectRequest,
+    ) -> Result<Option<OpsSchedulerConfig>> {
+        let project_id = required_field(&request.project_id, "projectId")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(load_ops_scheduler_config(
-            &db, project_id,
-        )?)?)
+        load_ops_scheduler_config(&db, project_id)
     }
 
-    fn ops_scheduler_claim(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
-        let owner_id = required_str(&payload, "ownerId")?;
+    fn ops_scheduler_claim(
+        &self,
+        request: OpsSchedulerClaimRequest,
+    ) -> Result<Option<OpsTaskLease>> {
+        let project_id = required_field(&request.project_id, "projectId")?;
+        let owner_id = required_field(&request.owner_id, "ownerId")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(claim_ops_lease(
-            &db, project_id, owner_id,
-        )?)?)
+        claim_ops_lease(&db, project_id, owner_id)
     }
 
-    fn ops_scheduler_heartbeat(&self, payload: Value) -> Result<Value> {
-        let lease_id = required_str(&payload, "leaseId")?;
-        let owner_id = required_str(&payload, "ownerId")?;
+    fn ops_scheduler_heartbeat(
+        &self,
+        request: OpsSchedulerHeartbeatRequest,
+    ) -> Result<OpsTaskLease> {
+        let lease_id = required_field(&request.lease_id, "leaseId")?;
+        let owner_id = required_field(&request.owner_id, "ownerId")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(heartbeat_ops_lease(
-            &db, lease_id, owner_id,
-        )?)?)
+        heartbeat_ops_lease(&db, lease_id, owner_id)
     }
 
-    fn ops_scheduler_finish(&self, payload: Value) -> Result<Value> {
-        let lease_id = required_str(&payload, "leaseId")?;
-        let owner_id = required_str(&payload, "ownerId")?;
-        let state = required_str(&payload, "state")?;
+    fn ops_scheduler_finish(&self, request: OpsSchedulerFinishRequest) -> Result<()> {
+        let lease_id = required_field(&request.lease_id, "leaseId")?;
+        let owner_id = required_field(&request.owner_id, "ownerId")?;
+        let state = required_field(&request.state, "state")?;
         let db = self.lock_db()?;
-        finish_ops_lease(&db, lease_id, owner_id, state)?;
-        Ok(Value::Null)
+        finish_ops_lease(&db, lease_id, owner_id, state)
     }
 
-    fn ops_scheduler_recover(&self, payload: Value) -> Result<Value> {
-        let lease_id = required_str(&payload, "leaseId")?;
-        let state = required_str(&payload, "state")?;
+    fn ops_scheduler_recover(&self, request: OpsSchedulerRecoverRequest) -> Result<OpsTaskLease> {
+        let lease_id = required_field(&request.lease_id, "leaseId")?;
+        let state = required_field(&request.state, "state")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(recover_ops_lease(
-            &db, lease_id, state,
-        )?)?)
+        recover_ops_lease(&db, lease_id, state)
     }
 
-    fn git_status(&self, payload: Value) -> Result<Value> {
-        let path = required_str(&payload, "path")?;
-        let include_worktrees = payload
-            .get("includeWorktrees")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        Ok(serde_json::to_value(read_git_status(
+    fn git_status(&self, request: GitStatusRequest) -> Result<GitStatusDto> {
+        let path = required_field(&request.path, "path")?;
+        Ok(read_git_status(
             &expand_home_path(path),
-            include_worktrees,
-        ))?)
+            request.include_worktrees,
+        ))
     }
 
-    fn git_diff(&self, payload: Value) -> Result<Value> {
-        let path = required_str(&payload, "path")?;
-        Ok(serde_json::to_value(read_git_diff(&expand_home_path(
-            path,
-        ))?)?)
+    fn git_diff(&self, request: GitPathRequest) -> Result<GitDiffDto> {
+        let path = required_field(&request.path, "path")?;
+        read_git_diff(&expand_home_path(path))
     }
 
     fn git_worktree_create(&self, payload: Value) -> Result<Value> {
@@ -3257,20 +3218,15 @@ impl Core {
         }))
     }
 
-    fn canvas_get(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
+    fn canvas_get(&self, request: CanvasIdRequest) -> Result<CanvasDto> {
+        let canvas_id = required_field(&request.canvas_id, "canvasId")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(load_canvas(&db, canvas_id)?)?)
+        load_canvas(&db, canvas_id)
     }
 
-    fn canvas_upsert_node(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
-        let node = serde_json::from_value::<CanvasNodeDto>(
-            payload
-                .get("node")
-                .cloned()
-                .ok_or_else(|| anyhow!("canvas_upsert_node payload.node is required"))?,
-        )?;
+    fn canvas_upsert_node(&self, request: CanvasUpsertNodeRequest) -> Result<CanvasNodeDto> {
+        let canvas_id = required_field(&request.canvas_id, "canvasId")?;
+        let node = request.node;
         if node.id.trim().is_empty() {
             bail!("canvas_upsert_node payload.node.id is required");
         }
@@ -3284,48 +3240,32 @@ impl Core {
             load_nodes(&db, canvas_id)?
                 .into_iter()
                 .find(|stored| stored.id == node.id)
-                .map(serde_json::to_value)
-                .transpose()?
                 .ok_or_else(|| anyhow!("upserted node was not found"))
         })
     }
 
-    fn canvas_layout_get(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
+    fn canvas_layout_get(&self, request: CanvasIdRequest) -> Result<Option<CanvasLayoutDto>> {
+        let canvas_id = required_field(&request.canvas_id, "canvasId")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(load_canvas_layout(&db, canvas_id)?)?)
+        load_canvas_layout(&db, canvas_id)
     }
 
-    fn canvas_layout_save(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
-        let layout = serde_json::from_value::<CanvasLayoutDocumentDto>(
-            payload
-                .get("layout")
-                .cloned()
-                .ok_or_else(|| anyhow!("canvas_layout_save payload.layout is required"))?,
-        )?;
+    fn canvas_layout_save(&self, request: CanvasLayoutSaveRequest) -> Result<CanvasLayoutDto> {
+        let canvas_id = required_field(&request.canvas_id, "canvasId")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(save_canvas_layout(
-            &db, canvas_id, layout,
-        )?)?)
+        save_canvas_layout(&db, canvas_id, request.layout)
     }
 
-    fn canvas_list_project(&self, payload: Value) -> Result<Value> {
+    fn canvas_list_project(&self, request: CanvasListProjectRequest) -> Result<Vec<CanvasDto>> {
         let db = self.lock_db()?;
-        let project_id = if let Some(project_id) = payload
-            .get("projectId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-        {
-            project_id.to_string()
-        } else {
-            let canvas_id = required_str(&payload, "canvasId")?;
-            load_canvas(&db, canvas_id)?.project_id
+        let project_id = match request.project_id.filter(|value| !value.is_empty()) {
+            Some(project_id) => project_id,
+            None => {
+                let canvas_id = request.canvas_id.unwrap_or_default();
+                load_canvas(&db, required_field(&canvas_id, "canvasId")?)?.project_id
+            }
         };
-        Ok(serde_json::to_value(load_project_canvases(
-            &db,
-            &project_id,
-        )?)?)
+        load_project_canvases(&db, &project_id)
     }
 
     fn canvas_apply_patch(&self, payload: Value) -> Result<Value> {
@@ -3417,30 +3357,25 @@ impl Core {
         Ok(serde_json::to_value(load_canvas(&db, canvas_id)?)?)
     }
 
-    fn canvas_create_project(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
-        let requested_name = payload
-            .get("name")
-            .and_then(Value::as_str)
+    fn canvas_create_project(&self, request: CanvasCreateRequest) -> Result<CanvasDto> {
+        let project_id = required_field(&request.project_id, "projectId")?;
+        let requested_name = request
+            .name
+            .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
-        let theme_id = payload
-            .get("themeId")
-            .and_then(Value::as_str)
+        let theme_id = request
+            .theme_id
+            .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or("mono-dark");
-        let camera = payload
-            .get("camera")
-            .cloned()
-            .map(serde_json::from_value::<CameraDto>)
-            .transpose()?
-            .unwrap_or(CameraDto {
-                x: 90.0,
-                y: 76.0,
-                scale: 0.86,
-            });
+        let camera = request.camera.unwrap_or(CameraDto {
+            x: 90.0,
+            y: 76.0,
+            scale: 0.86,
+        });
         let db = self.lock_db()?;
         let exists: Option<String> = db
             .query_row(
@@ -3459,11 +3394,8 @@ impl Core {
         let name = requested_name
             .map(Ok)
             .unwrap_or_else(|| default_workspace_name_for_project(&db, project_id))?;
-        let grid_x = payload
-            .get("gridX")
-            .and_then(Value::as_i64)
-            .unwrap_or(sort_index);
-        let grid_y = payload.get("gridY").and_then(Value::as_i64).unwrap_or(0);
+        let grid_x = request.grid_x.unwrap_or(sort_index);
+        let grid_y = request.grid_y.unwrap_or(0);
         db.execute(
             "INSERT INTO canvases (id, project_id, name, theme_id, camera_json, sort_index, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
@@ -3477,11 +3409,11 @@ impl Core {
                 ts
             ],
         )?;
-        Ok(serde_json::to_value(load_canvas(&db, &canvas_id)?)?)
+        load_canvas(&db, &canvas_id)
     }
 
-    fn canvas_reset_project(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
+    fn canvas_reset_project(&self, request: ProjectIdRequest) -> Result<CanvasDto> {
+        let project_id = required_field(&request.project_id, "projectId")?;
         let mut db = self.lock_db()?;
         let exists: Option<String> = db
             .query_row(
@@ -3548,11 +3480,11 @@ impl Core {
                 config.adapter_id.as_deref(),
             )?;
         }
-        Ok(serde_json::to_value(load_canvas(&db, &canvas_id)?)?)
+        load_canvas(&db, &canvas_id)
     }
 
-    fn canvas_delete(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
+    fn canvas_delete(&self, request: CanvasIdRequest) -> Result<bool> {
+        let canvas_id = required_field(&request.canvas_id, "canvasId")?;
         let mut db = self.lock_db()?;
         let project_id: Option<String> = db
             .query_row(
@@ -3562,7 +3494,7 @@ impl Core {
             )
             .optional()?;
         let Some(project_id) = project_id else {
-            return Ok(json!(false));
+            return Ok(false);
         };
         let canvas_count: i64 = db.query_row(
             "SELECT COUNT(*) FROM canvases WHERE project_id = ?1",
@@ -3606,12 +3538,12 @@ impl Core {
         tx.execute("DELETE FROM nodes WHERE canvas_id = ?1", params![canvas_id])?;
         let deleted = tx.execute("DELETE FROM canvases WHERE id = ?1", params![canvas_id])?;
         tx.commit()?;
-        Ok(json!(deleted > 0))
+        Ok(deleted > 0)
     }
 
-    fn canvas_rename(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
-        let name = required_str(&payload, "name")?.trim();
+    fn canvas_rename(&self, request: CanvasRenameRequest) -> Result<CanvasDto> {
+        let canvas_id = required_field(&request.canvas_id, "canvasId")?;
+        let name = request.name.trim();
         if name.is_empty() {
             bail!("payload.name is required");
         }
@@ -3623,12 +3555,12 @@ impl Core {
         if updated == 0 {
             bail!("canvas was not found");
         }
-        Ok(serde_json::to_value(load_canvas(&db, canvas_id)?)?)
+        load_canvas(&db, canvas_id)
     }
 
-    fn canvas_set_theme(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
-        let theme_id = required_str(&payload, "themeId")?;
+    fn canvas_set_theme(&self, request: CanvasSetThemeRequest) -> Result<()> {
+        let canvas_id = required_field(&request.canvas_id, "canvasId")?;
+        let theme_id = required_field(&request.theme_id, "themeId")?;
         let db = self.lock_db()?;
         let updated_at = now();
         db.execute(
@@ -3639,7 +3571,7 @@ impl Core {
             "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
             params!["theme", json!(theme_id).to_string(), updated_at],
         )?;
-        Ok(Value::Null)
+        Ok(())
     }
 
     fn canvas_reorder_project(&self, payload: Value) -> Result<Value> {
@@ -5022,6 +4954,9 @@ impl Core {
         for arg in &args {
             builder.arg(arg);
         }
+        for (key, value) in terminal_identity_env(&self.version) {
+            builder.env(key, value);
+        }
         for (key, value) in &command_env {
             builder.env(key, value);
         }
@@ -5177,23 +5112,27 @@ impl Core {
         Ok(Value::Null)
     }
 
-    fn terminal_viewport(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
-        let display_offset = payload
-            .get("displayOffset")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("terminal_viewport payload.displayOffset is required"))?;
-        let display_offset =
-            usize::try_from(display_offset).context("terminal viewport offset is too large")?;
+    fn terminal_viewport(&self, request: TerminalViewportRequest) -> Result<TerminalFrame> {
+        let session_id = required_field(&request.session_id, "sessionId")?;
         let sessions = self.lock_pty_sessions()?;
         let session = sessions
             .get(session_id)
             .ok_or_else(|| anyhow!("unknown session: {session_id}"))?;
         let mut terminal = lock_terminal_model(&session.terminal);
-        let frame = terminal.set_viewport(display_offset);
-        let response = serde_json::to_value(&frame)?;
-        emit_terminal_frame(&*self.events, frame);
-        Ok(response)
+        let frame = terminal.set_viewport(request.display_offset);
+        emit_terminal_frame(&*self.events, frame.clone());
+        Ok(frame)
+    }
+
+    fn terminal_search(&self, request: TerminalSearchRequest) -> Result<TerminalSearchResult> {
+        let session_id = required_field(&request.session_id, "sessionId")?;
+        let terminal = self
+            .lock_pty_sessions()?
+            .get(session_id)
+            .map(|session| session.terminal.clone())
+            .ok_or_else(|| anyhow!("unknown session: {session_id}"))?;
+        let result = lock_terminal_model(&terminal).search(&request.query, request.case_sensitive);
+        Ok(result)
     }
 
     fn pty_kill(&self, payload: Value) -> Result<Value> {
@@ -5210,14 +5149,10 @@ impl Core {
         Ok(Value::Null)
     }
 
-    fn session_list(&self, payload: Value) -> Result<Value> {
-        let limit = payload
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(30)
-            .clamp(1, 100) as i64;
+    fn session_list(&self, request: SessionListRequest) -> Result<Vec<SessionHistoryItemDto>> {
+        let limit = request.limit.unwrap_or(30).clamp(1, 100) as i64;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(load_session_history(&db, limit)?)?)
+        load_session_history(&db, limit)
     }
 
     fn session_statuses(&self, payload: Value) -> Result<Value> {
@@ -5277,18 +5212,14 @@ impl Core {
         })?)
     }
 
-    fn session_transcript_page(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
-        let before_seq = payload.get("beforeSeq").and_then(Value::as_u64);
-        let limit = payload
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(250)
-            .clamp(1, 500) as usize;
-        let visible = payload
-            .get("visible")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    fn session_transcript_page(
+        &self,
+        request: SessionTranscriptPageRequest,
+    ) -> Result<SessionTranscriptPageDto> {
+        let session_id = required_field(&request.session_id, "sessionId")?;
+        let before_seq = request.before_seq;
+        let limit = request.limit.unwrap_or(250).clamp(1, 500) as usize;
+        let visible = request.visible;
         let db = self.lock_db()?;
         let (chunks, total_chunk_count) =
             load_session_chunk_page(&db, session_id, before_seq, limit)?;
@@ -5304,7 +5235,7 @@ impl Core {
         } else {
             false
         };
-        Ok(serde_json::to_value(SessionTranscriptPageDto {
+        Ok(SessionTranscriptPageDto {
             session_id: session_id.to_string(),
             text,
             chunk_count: chunks.len(),
@@ -5312,13 +5243,13 @@ impl Core {
             start_seq,
             end_seq,
             has_more,
-        })?)
+        })
     }
 
-    fn session_search(&self, payload: Value) -> Result<Value> {
-        let query = required_str(&payload, "query")?;
+    fn session_search(&self, request: SessionSearchRequest) -> Result<Vec<SessionSearchResultDto>> {
+        let query = required_field(&request.query, "query")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(search_session_history(&db, query)?)?)
+        search_session_history(&db, query)
     }
 
     fn terminal_session_index(&self, payload: Value) -> Result<Value> {
@@ -5816,7 +5747,17 @@ impl Core {
         let signature_status = if self.skip_update_signature_verify() {
             "skipped".to_string()
         } else {
-            match verify_update_signature(&update_path) {
+            let verified = verify_update_signature(&update_path).and_then(|status| {
+                if let Some(installed) = self.installed_build_path() {
+                    let update_signer = BuildSigner {
+                        team: build_signer(&update_path).team,
+                        status: status.clone(),
+                    };
+                    enforce_update_publisher(&build_signer(&installed), &update_signer)?;
+                }
+                Ok(status)
+            });
+            match verified {
                 Ok(status) => status,
                 Err(error) => {
                     if update_path.is_dir() {
@@ -5843,6 +5784,16 @@ impl Core {
             signature_status,
             message: format!("Downloaded {}.", update.asset_name),
         })
+    }
+
+    /// The installed build whose publisher an update must match: the `.app` bundle
+    /// on macOS, the executable elsewhere.
+    fn installed_build_path(&self) -> Option<PathBuf> {
+        if let Some(bundle) = self.paths.current_app_bundle_path.clone() {
+            return Some(bundle);
+        }
+        let executable = self.paths.current_executable_path.clone()?;
+        Some(enclosing_app_bundle(&executable).unwrap_or(executable))
     }
 
     fn skip_update_signature_verify(&self) -> bool {
@@ -6784,6 +6735,14 @@ fn load_project_dto(db: &Connection, project_id: &str) -> Result<ProjectDto> {
         github_remote: git.github_remote,
         path_exists: git.path_exists,
     })
+}
+
+/// A typed request field that must not be empty.
+fn required_field<'a>(value: &'a str, key: &str) -> Result<&'a str> {
+    if value.is_empty() {
+        bail!("payload.{key} is required");
+    }
+    Ok(value)
 }
 
 fn required_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str> {

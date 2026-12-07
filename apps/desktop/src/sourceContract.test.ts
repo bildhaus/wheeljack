@@ -43,6 +43,7 @@ import {
   parseOpsSteeringDirective,
   paneDropPosition,
   parseProjectDocumentProposal,
+  preferencesFromSettings,
   renderKanban,
   recoverOpsVerificationRuns,
   resolveAgentCwd,
@@ -140,7 +141,7 @@ test("flushes pending Ops state before approving a project-document write", () =
 });
 
 test("supports missing-project recovery and avoids activating absent folders", () => {
-  expect(appSource).toContain('callCore<Project>("project_relink"');
+  expect(appSource).toContain('callCore("project_relink"');
   expect(appSource).toContain("projectId: missingProject.id");
   expect(appSource).toContain("const startupProject = existingProjects.find((candidate) => candidate.pathExists !== false)");
   expect(paritySource).toContain("Folder missing");
@@ -536,7 +537,7 @@ test("adds context menus without removing existing pane, project, or task contro
   expect(homeSource).toContain("<ProjectMenuItems context");
   expect(paritySource).toContain("Project settings");
   expect(paritySource).toContain('role="radiogroup" aria-label="Project icon"');
-  expect(appSource).toContain('callCore<Project>("project_update", { project: nextProject })');
+  expect(appSource).toContain('callCore("project_update", { project: nextProject })');
   expect(homeSource).toContain("<DropdownMenuTrigger asChild>");
   expect(opsSource).toContain("renderTaskMenuItems(card, cardRole, childProgress, true)");
   expect(opsSource).toContain("<DropdownMenuTrigger asChild>");
@@ -980,8 +981,8 @@ test("separates activity and searchable session recall", () => {
   expect(panelSource).toContain("submittedSessionQuery");
   expect(panelSource).toContain('aria-label="Search session transcripts"');
   expect(panelSource).toContain("data-session-id={sessionId}");
-  expect(appSource).toContain('callCore<SessionSearchResult[]>("session_search"');
-  expect(appSource).toContain('callCore<SessionTranscriptPage>("session_transcript_page"');
+  expect(appSource).toContain('callCore("session_search"');
+  expect(appSource).toContain('callCore("session_transcript_page"');
   expect(appSource).toContain('callCore("session_clear_transcripts"');
   expect(appSource).toContain("if (isLiveSessionStatus(item.status))");
   expect(paritySource).toContain("export function TranscriptDrawerSurface");
@@ -996,14 +997,14 @@ test("exposes canvas CRUD and restores the last canvas per project", () => {
   expect(appSource).toContain('className={`wj-canvas-tab${item.id === canvas?.id ? " active" : ""}`}');
   expect(appSource).toContain("if (item.id !== canvasRef.current?.id) await activateCanvas(item)");
   expect(appSource).toContain("open={canvasMenuId === item.id}");
-  expect(appSource).toContain('callCore<Canvas>("canvas_get"');
-  expect(appSource).toContain('callCore<Canvas>("canvas_create_project"');
-  expect(appSource).toContain('callCore<Canvas>("canvas_rename"');
+  expect(appSource).toContain('callCore("canvas_get"');
+  expect(appSource).toContain('callCore("canvas_create_project"');
+  expect(appSource).toContain('callCore("canvas_rename"');
   expect(appSource).toContain('callCore("canvas_delete"');
   expect(appSource).toContain("canvases.length <= 1");
   expect(appSource).toContain("Close every runtime pane");
   expect(appSource).toContain("preferencesRef.current.lastCanvasByProject[nextProject.id]");
-  expect(appSource).toContain('callCore<Canvas[]>("canvas_list_project", { projectId: nextProject.id })');
+  expect(appSource).toContain('callCore("canvas_list_project", { projectId: nextProject.id })');
 });
 
 test("offers every persisted pane type from New pane", () => {
@@ -1174,7 +1175,14 @@ test("persists sidebar visibility while tolerating legacy disclosure preferences
   expect(appSource).toContain("const sidebarIsCollapsed = preferences.sidebarCollapsed || compactWindow");
   expect(appSource).toContain("updatePreferences({ sidebarCollapsed })");
   expect(appSource).not.toContain("expandedProjectIds={preferences.expandedProjectIds}");
-  expect(appSource).toContain("const expandedProjectIds = Array.isArray(source.expandedProjectIds)");
+  // Legacy disclosure preferences are tolerated, deduplicated, and stripped of junk.
+  // This moved to uiPreferences.ts with preferencesFromSettings, so it is behavioural.
+  expect(preferencesFromSettings({
+    desktopUiPreferences: { expandedProjectIds: ["project-a", 7, "project-a", "project-b"] },
+  }).expandedProjectIds).toEqual(["project-a", "project-b"]);
+  expect(preferencesFromSettings({
+    desktopUiPreferences: { expandedProjectIds: "project-a" },
+  }).expandedProjectIds).toEqual([]);
 });
 
 test("only offers a real attached terminal and never renders structured protocol text as one", () => {
@@ -1184,7 +1192,7 @@ test("only offers a real attached terminal and never renders structured protocol
   expect(supportsAttachedTerminal({
     structured: true,
     protocol: "custom",
-    capabilities: { cancel: false, interact: false, resume: false, attachedTerminal: true },
+    capabilities: { cancel: false, interact: false, resume: false, attachedTerminal: true, imageInput: false, steer: false },
   })).toBe(true);
   const paneSource = workspaceRuntimeSource.slice(workspaceRuntimeSource.indexOf("function Pane({"), workspaceRuntimeSource.indexOf("function DataPane"));
   expect(paneSource).toContain("chatView || !runtime.terminalSessionId");

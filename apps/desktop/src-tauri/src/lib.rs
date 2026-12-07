@@ -23,7 +23,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::{ipc::Channel, Manager, RunEvent, State};
+use tauri::{
+    ipc::{Channel, InvokeResponseBody},
+    Manager, RunEvent, State,
+};
 use wheeljack_core::{Core, EventSink, InitOptions};
 
 const LEGACY_WINDOWS_DATA_DIR: &str = "wheeljack";
@@ -206,11 +209,15 @@ fn inherited_adapter_environment() -> AdapterEnvironment {
     }
 }
 
-#[derive(Clone, Serialize)]
+/// The channel carries envelopes as ready-made JSON text so the forwarder can
+/// serialize a borrowed payload once instead of cloning it into an owned envelope.
+type CoreEventChannel = Channel<InvokeResponseBody>;
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CoreEventEnvelope {
-    event: String,
-    payload: Value,
+struct CoreEventEnvelope<'a> {
+    event: &'a str,
+    payload: &'a Value,
     protocol_version: u8,
     event_id: String,
     sequence: u64,
@@ -231,26 +238,37 @@ struct VsCodeThemeCatalog {
     settings_path: Option<String>,
 }
 
-fn envelope(sequence: u64, event: &str, payload: &Value) -> CoreEventEnvelope {
-    CoreEventEnvelope {
-        event: event.to_string(),
-        payload: payload.clone(),
+fn envelope(sequence: u64, event: &str, payload: &Value) -> InvokeResponseBody {
+    let envelope = CoreEventEnvelope {
+        event,
+        payload,
         protocol_version: 2,
         event_id: format!("event-{sequence}"),
         sequence,
-    }
+    };
+    // Serializing a `Value` with string keys cannot fail; an empty object keeps the
+    // transport well-formed if that ever changes.
+    InvokeResponseBody::Json(serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()))
+}
+
+/// Builds the same envelope as [`envelope`] around a payload that is already JSON.
+fn envelope_from_json(sequence: u64, event: &str, payload_json: &str) -> InvokeResponseBody {
+    let event = serde_json::to_string(event).unwrap_or_else(|_| "\"\"".to_string());
+    InvokeResponseBody::Json(format!(
+        r#"{{"event":{event},"payload":{payload_json},"protocolVersion":2,"eventId":"event-{sequence}","sequence":{sequence}}}"#
+    ))
 }
 
 #[derive(Default)]
 struct EventForwarder {
-    channel: Mutex<Option<Channel<CoreEventEnvelope>>>,
+    channel: Mutex<Option<CoreEventChannel>>,
     sequence: AtomicU64,
     dispatch: Mutex<()>,
     terminal_ui_fixtures: Mutex<BTreeSet<String>>,
 }
 
 impl EventForwarder {
-    fn connect(&self, channel: Channel<CoreEventEnvelope>) {
+    fn connect(&self, channel: CoreEventChannel) {
         let _dispatch = self
             .dispatch
             .lock()
@@ -323,6 +341,35 @@ impl EventSink for EventForwarder {
             let _ = channel.send(envelope(sequence, event, payload));
         }
     }
+
+    fn emit_json(&self, event: &str, payload_json: &str) {
+        // A UI fixture suppresses real frames for its session, which needs the
+        // session id. Fixtures exist only in smoke mode, so take the slow path then.
+        let fixtures_active = !self
+            .terminal_ui_fixtures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty();
+        if fixtures_active {
+            if let Ok(payload) = serde_json::from_str::<Value>(payload_json) {
+                self.emit(event, &payload);
+            }
+            return;
+        }
+        let _dispatch = self
+            .dispatch
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let channel = self
+            .channel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(channel) = channel {
+            let _ = channel.send(envelope_from_json(sequence, event, payload_json));
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -368,14 +415,16 @@ impl CoreHost {
         })
     }
 
-    fn call(&self, request_json: &str) -> Result<String, String> {
-        let core = self
-            .core
+    fn connected_core(&self) -> Result<Arc<Core>, String> {
+        self.core
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
-            .ok_or_else(|| "wheeljack core is not connected.".to_string())?;
-        Ok(core.call_json(request_json))
+            .ok_or_else(|| "wheeljack core is not connected.".to_string())
+    }
+
+    fn call(&self, request_json: &str) -> Result<String, String> {
+        Ok(self.connected_core()?.call_json(request_json))
     }
 
     fn shutdown(&self) {
@@ -469,7 +518,7 @@ fn verify_adapter_smoke(host: &CoreHost, adapter_id: &str, cwd: &str) -> Result<
 #[tauri::command]
 async fn core_connect(
     app: tauri::AppHandle,
-    events: Channel<CoreEventEnvelope>,
+    events: CoreEventChannel,
     host: State<'_, CoreHost>,
     adapter_environment: State<'_, AdapterEnvironment>,
 ) -> Result<CoreConnection, String> {
@@ -580,7 +629,13 @@ fn ui_smoke_update_mode() -> Option<String> {
 
 #[tauri::command]
 async fn core_call(request_json: String, host: State<'_, CoreHost>) -> Result<String, String> {
-    host.call(&request_json)
+    // Core commands are synchronous and some run for seconds (git, adapter probes,
+    // update downloads). Run them on the blocking pool so they cannot occupy the
+    // async runtime's worker threads and stall unrelated commands.
+    let core = host.connected_core()?;
+    tauri::async_runtime::spawn_blocking(move || core.call_json(&request_json))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1445,11 +1500,35 @@ mod tests {
 
     #[test]
     fn event_envelopes_are_monotonic_protocol_v2() {
-        let first = envelope(1, "terminal:frame", &json!({"sessionId": "one"}));
-        let second = envelope(2, "pty:exit", &json!({"sessionId": "one"}));
-        assert_eq!(first.protocol_version, 2);
-        assert_eq!(first.event_id, "event-1");
-        assert!(second.sequence > first.sequence);
+        let first = envelope_value(envelope(1, "terminal:frame", &json!({"sessionId": "one"})));
+        let second = envelope_value(envelope(2, "pty:exit", &json!({"sessionId": "one"})));
+        assert_eq!(first["protocolVersion"], 2);
+        assert_eq!(first["eventId"], "event-1");
+        assert_eq!(first["event"], "terminal:frame");
+        assert_eq!(first["payload"]["sessionId"], "one");
+        assert!(second["sequence"].as_u64() > first["sequence"].as_u64());
+    }
+
+    fn envelope_value(body: InvokeResponseBody) -> Value {
+        match body {
+            InvokeResponseBody::Json(text) => serde_json::from_str(&text).unwrap(),
+            InvokeResponseBody::Raw(_) => panic!("core events are JSON"),
+        }
+    }
+
+    #[test]
+    fn pre_serialized_envelopes_match_the_structured_form() {
+        let payload = json!({
+            "sessionId": "one",
+            "dirtyRows": [{ "index": 3, "runs": [{ "text": "quote \" and \\ slash" }] }]
+        });
+        let structured = envelope_value(envelope(7, "terminal:frame", &payload));
+        let serialized = envelope_value(envelope_from_json(
+            7,
+            "terminal:frame",
+            &serde_json::to_string(&payload).unwrap(),
+        ));
+        assert_eq!(structured, serialized);
     }
 
     #[test]

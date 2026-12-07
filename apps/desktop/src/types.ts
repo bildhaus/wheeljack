@@ -1,6 +1,15 @@
+import type * as Wire from "./generated/core";
 import type { ThemeDefinition } from "./theme";
 
 export type JsonObject = Record<string, unknown>;
+
+/**
+ * Types that cross the core boundary are generated from the Rust wire types into
+ * `generated/core.ts` and aliased here. Field names and optionality always come
+ * from Rust; the shell only narrows a field where it knows more than the wire
+ * type says, such as a string the core restricts to a few values.
+ */
+type Narrow<W, N extends { [K in keyof N]: K extends keyof W ? unknown : never }> = Omit<W, keyof N> & N;
 
 export interface CoreEventEnvelope {
   event: string;
@@ -37,79 +46,27 @@ export interface CoreStatus {
   startupRecovery: StartupRecoveryState;
 }
 
-export interface StartupRecoveryState {
-  previousUncleanShutdown: boolean;
-  safeMode: boolean;
-  consecutiveUncleanStarts: number;
-  crashReportPath?: string;
-  previousRunStartedAt?: string;
-  previousRunVersion?: string;
-}
+export type StartupRecoveryState = Wire.StartupRecoveryState;
 
-export interface Project {
-  id: string;
-  name: string;
-  path: string;
-  icon: string;
-  iconColor: string;
-  agentAccess: AgentAccessMode;
-  branch: string;
-  dirty: boolean;
-  githubRemote: boolean;
-  pathExists: boolean;
-}
+export type Project = Wire.ProjectDto;
 
-export interface CanvasNode {
-  id: string;
-  canvasId: string;
-  kind: "shell_terminal" | "agent_terminal" | string;
-  title: string;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  zIndex: number;
-  colSpan?: number;
-  rowSpan?: number;
-  singlePaneWidth?: number;
-  singlePaneHeight?: number;
-  data: JsonObject;
-  createdAt: string;
-  updatedAt: string;
-}
+export type CanvasNode = Wire.CanvasNodeDto;
 
-export interface Canvas {
-  id: string;
-  projectId: string;
-  name: string;
-  themeId: string;
-  nodes: CanvasNode[];
-}
+export type Canvas = Pick<Wire.CanvasDto, "id" | "projectId" | "name" | "themeId"> & { nodes: CanvasNode[] };
 
-export interface Session {
-  id: string;
-  projectId?: string;
-  nodeId: string;
-  adapterId: string;
-  cwd: string;
-  status: string;
+/**
+ * A session as the shell tracks it: either live (`SessionDto`, from a spawn) or a
+ * history row (`session_list`). History rows may lack a start time and carry the
+ * extra history fields.
+ */
+export type Session = Narrow<Wire.SessionDto, {
+  // Optional here: the shell also builds session references from usage rows.
   intent?: AgentSessionIntent;
-  startedAt: string;
-  nodeTitle?: string;
-  endedAt?: string;
-  chunkCount?: number;
-  transcriptPreview?: string;
-  protocol?: string;
-  driver?: string;
-  capabilities?: AgentRuntimeCapabilities;
-  runtimeInstanceId?: string;
-}
+  startedAt: string | null;
+}>
+  & Partial<Pick<Wire.SessionHistoryItemDto, "projectId" | "endedAt" | "chunkCount" | "transcriptPreview">>;
 
-export interface ProjectFileCatalog {
-  files: string[];
-  wheeljackDocuments: string[];
-  truncated: boolean;
-}
+export type ProjectFileCatalog = Wire.ProjectFileCatalogDto;
 
 export type AgentAccessMode = "default" | "full";
 export type AgentSessionIntent = "ask" | "code";
@@ -122,163 +79,41 @@ export function agentEffortOptions(adapterId: string): AgentEffort[] {
   return ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 }
 
-export interface AgentRuntimeCapabilities {
-  cancel: boolean;
-  interact: boolean;
-  resume: boolean;
-  attachedTerminal: boolean;
-  imageInput?: boolean;
-  steer?: boolean;
-}
+export type AgentRuntimeCapabilities = Wire.StructuredDriverCapabilities;
 
 export type PromptDeliveryState = "queued" | "dispatching" | "delivered" | "failed" | "indeterminate" | "blocked" | "canceled";
 
-export interface PromptDelivery {
-  id: string;
-  sessionId: string;
-  seq: number;
-  mode: "auto" | "next" | "steer";
-  state: PromptDeliveryState;
-  payload?: {
-    prompt: string;
-    historyText: string;
-    standingRoleApplied?: boolean;
-    imagePaths: string[];
-    provider?: string;
-    model?: string;
-    thinking?: string;
-    approvalPolicy?: string;
-    sandbox?: string;
+export type PromptDelivery = Narrow<Wire.PromptDeliveryDto, { mode: "auto" | "next" | "steer"; state: PromptDeliveryState }>;
+
+export type LifecycleTask = Wire.LifecycleTask;
+
+export type LifecycleManifest = Wire.LifecycleManifestDto;
+
+export type LifecycleRun = Narrow<Wire.LifecycleRunDto, { kind: "setup" | "preview" }>;
+
+export type SessionTranscript = Wire.SessionTranscriptDto;
+
+export type SessionHistoryItem = Narrow<Wire.SessionHistoryItemDto, { intent: AgentSessionIntent }>;
+
+export type SessionSearchResult = Wire.SessionSearchResultDto;
+
+export type Adapter = Pick<Wire.AdapterDto, "id" | "displayName" | "status" | "setupHint" | "enabled" | "supportsStructured" | "supportedApprovalPolicies">
+  & Partial<Pick<Wire.AdapterDto, "icon">>
+  & {
+    streaming?: { preferred?: { protocol?: string } };
+    /** Attached by the shell after probing; not part of the adapter record. */
+    probe?: AdapterProbe;
   };
-  revision: number;
-  attempts: number;
-  errorCode?: string;
-  errorMessage?: string;
-  createdAt: string;
-  updatedAt: string;
-  deliveredAt?: string;
-}
 
-export interface LifecycleTask {
-  command?: string[];
-  windows?: string[];
-  macos?: string[];
-  linux?: string[];
-  cwd?: string;
-  env: Record<string, string>;
-  url?: string;
-  timeoutSeconds?: number;
-}
+export type AdapterProbe = Wire.AdapterProbeDto;
 
-export interface LifecycleManifest {
-  path: string;
-  hash: string;
-  trusted: boolean;
-  version: number;
-  setup?: LifecycleTask;
-  preview?: LifecycleTask;
-}
+export type AdapterUpdatePlan = Wire.AdapterUpdatePlan;
 
-export interface LifecycleRun {
-  id: string;
-  projectId: string;
-  kind: "setup" | "preview";
-  state: string;
-  command: string[];
-  url?: string;
-  pid?: number;
-  exitCode?: number;
-  errorMessage?: string;
-  startedAt: string;
-  updatedAt: string;
-  endedAt?: string;
-}
+export type AdapterUpdateSkip = Wire.AdapterUpdateSkip;
 
-export interface SessionTranscript {
-  sessionId: string;
-  text: string;
-  chunkCount: number;
-}
+export type AdapterUpdatePreview = Wire.AdapterUpdateCatalog & { confirmationToken?: string; requiresConfirmation: boolean };
 
-export interface SessionHistoryItem extends Session {
-  nodeTitle: string;
-  chunkCount: number;
-  transcriptPreview: string;
-}
-
-export interface SessionSearchResult {
-  sessionId: string;
-  nodeId: string;
-  nodeTitle: string;
-  adapterId: string;
-  cwd: string;
-  status: string;
-  startedAt?: string;
-  snippet: string;
-}
-
-export interface Adapter {
-  id: string;
-  displayName: string;
-  icon?: string;
-  status: string;
-  setupHint: string;
-  enabled: boolean;
-  supportsStructured: boolean;
-  supportedApprovalPolicies: string[];
-  streaming?: {
-    preferred?: {
-      protocol?: string;
-    };
-  };
-  probe?: AdapterProbe;
-}
-
-export interface AdapterProbe {
-  adapterId: string;
-  executablePath?: string;
-  version?: string;
-  authStatus: string;
-  protocol?: string;
-  verificationStatus: string;
-  verifiedArgs: string[];
-  verificationFingerprint?: string;
-  docsUrl?: string;
-  repairCommand?: string;
-  message: string;
-  checkedAt: string;
-}
-
-export interface AdapterUpdatePlan {
-  adapterId: string;
-  displayName: string;
-  executablePath: string;
-  manager: string;
-  packageName: string;
-  command: string;
-}
-
-export interface AdapterUpdateSkip {
-  adapterId: string;
-  displayName: string;
-  reason: string;
-}
-
-export interface AdapterUpdatePreview {
-  confirmationToken?: string;
-  requiresConfirmation: boolean;
-  updates: AdapterUpdatePlan[];
-  skipped: AdapterUpdateSkip[];
-}
-
-export interface AdapterUpdateResult {
-  adapterId: string;
-  displayName: string;
-  manager: string;
-  command: string;
-  success: boolean;
-  message: string;
-}
+export type AdapterUpdateResult = Wire.AdapterUpdateResult;
 
 export interface AdapterUpdateExecution {
   results: AdapterUpdateResult[];
@@ -294,36 +129,11 @@ export interface AgentProfile {
 
 export type BotScope = "global" | "project";
 
-export interface BotLaunch {
-  adapterId: string;
-  provider?: string;
-  model?: string;
-  thinking?: AgentEffort;
-}
+export type BotLaunch = Narrow<Wire.BotLaunchDto, { thinking?: AgentEffort }>;
 
-export interface BotProfile {
-  id: string;
-  scope: BotScope;
-  projectId?: string;
-  name: string;
-  roleDescription: string;
-  avatarSeed: string;
-  launch: BotLaunch;
-  launchCount: number;
-  lastUsedAt?: string;
-  createdAt: string;
-  updatedAt: string;
-}
+export type BotProfile = Narrow<Wire.BotProfileDto, { scope: BotScope; launch: BotLaunch }>;
 
-export interface BotProfileInput {
-  id?: string;
-  scope: BotScope;
-  projectId?: string;
-  name: string;
-  roleDescription: string;
-  avatarSeed?: string;
-  launch: BotLaunch;
-}
+export type BotProfileInput = Narrow<Wire.BotProfileInput, { scope: BotScope; launch: BotLaunch }>;
 
 export interface AgentSpecialistSuggestion {
   name: string;
@@ -342,12 +152,7 @@ export interface BotSnapshot {
   launch: BotLaunch;
 }
 
-export interface SessionTranscriptPage extends SessionTranscript {
-  totalChunkCount: number;
-  startSeq?: number;
-  endSeq?: number;
-  hasMore: boolean;
-}
+export type SessionTranscriptPage = Wire.SessionTranscriptPageDto;
 
 export interface AgentModelOption {
   id: string;
@@ -378,71 +183,21 @@ export interface ActivityEvent {
   adapterId?: string;
 }
 
-export interface GitStatus {
-  isRepo: boolean;
-  pathExists: boolean;
-  branch: string;
-  dirty: boolean;
-  githubRemote: boolean;
-  changedFiles: string[];
-  worktrees: GitWorktree[];
-}
+export type GitStatus = Wire.GitStatusDto;
 
-export interface GitDiff {
-  isRepo: boolean;
-  text: string;
-  truncated: boolean;
-}
+export type GitDiff = Wire.GitDiffDto;
 
-export interface GitWorktree {
-  path: string;
-  branch: string;
-  head: string;
-  detached: boolean;
-  bare: boolean;
-  dirty: boolean;
-}
+export type GitWorktree = Wire.GitWorktreeDto;
 
-export interface GitWorktreeCreateResult {
-  worktree: GitWorktree;
-  status: GitStatus;
-  cwd: string;
-  baseCommit: string;
-}
+export type GitWorktreeCreateResult = Wire.GitWorktreeCreateResult;
 
-export interface GitTaskWorkspacePreserved {
-  path: string;
-  reason: string;
-  retryable: boolean;
-}
+export type GitTaskWorkspacePreserved = Wire.GitTaskWorkspacePreservedDto;
 
-export interface GitTaskWorkspacesCleanupResult {
-  removedWorktrees: string[];
-  removedResidualDirectories: string[];
-  preserved: GitTaskWorkspacePreserved[];
-  status: GitStatus;
-}
+export type GitTaskWorkspacesCleanupResult = Wire.GitTaskWorkspacesCleanupResult;
 
-export interface GitWorktreeReview {
-  branch: string;
-  baseCommit: string;
-  headCommit: string;
-  snapshotId: string;
-  changedFiles: string[];
-  text: string;
-  truncated: boolean;
-}
+export type GitWorktreeReview = Wire.GitWorktreeReviewResult;
 
-export interface GitWorktreeIntegrate {
-  status: "integrated" | "empty" | "source_dirty" | "target_dirty" | "conflict" | "orphaned_source";
-  branch: string;
-  baseCommit: string;
-  sourceHead: string;
-  targetHead: string;
-  previousTargetHead: string;
-  commits: string[];
-  message: string;
-}
+export type GitWorktreeIntegrate = Narrow<Wire.GitWorktreeIntegrateResult, { status: "integrated" | "empty" | "source_dirty" | "target_dirty" | "conflict" | "orphaned_source" }>;
 
 export interface OpsReviewEvidence {
   scope: "task" | "shared";
@@ -456,28 +211,9 @@ export interface OpsReviewEvidence {
   snapshotId?: string;
 }
 
-export interface RouteTargetPreview {
-  taskId?: string;
-  task: string;
-  nodeId: string;
-  title: string;
-  adapterId: string;
-  sessionId?: string;
-  ready: boolean;
-  writes: string[];
-  reason?: string;
-}
+export type RouteTargetPreview = Wire.RouteTargetPreviewDto;
 
-export interface RoutePreview {
-  previewId: string;
-  confirmationToken: string;
-  message: string;
-  risk: string;
-  recipients: string[];
-  writes: string[];
-  requiresConfirmation: boolean;
-  targets?: RouteTargetPreview[];
-}
+export type RoutePreview = Wire.RoutePreviewDto;
 
 export interface RouteAssignment {
   target: string;
@@ -485,12 +221,7 @@ export interface RouteAssignment {
   taskId?: string;
 }
 
-export interface RouteExecuteResult {
-  ok: boolean;
-  message: string;
-  deliveredCount: number;
-  targets: Array<Pick<RouteTargetPreview, "taskId" | "task" | "nodeId" | "title" | "reason"> & { delivered: boolean }>;
-}
+export type RouteExecuteResult = Wire.RouteExecuteDto;
 
 export interface OpsCard {
   id: string;
@@ -553,6 +284,8 @@ export interface OpsTaskReconciliation {
 
 export type OpsRunStepState = "pending" | "running" | "blocked" | "done" | "failed";
 
+// Run progress is stored in the shell-owned Plan document after `parseOpsRunProgress`
+// validates it, so it is declared here rather than aliased to the wire type.
 export interface OpsRunStep {
   id: string;
   label: string;
@@ -668,11 +401,7 @@ export interface OpsTaskEvent {
 
 export type OpsOrchestrationAction = "assign" | "transfer" | "resume" | "review" | "pause" | "release" | "approve" | "complete";
 
-export interface KanbanColumn {
-  id: string;
-  title: string;
-  role: "queued" | "active" | "review" | "done";
-}
+export type KanbanColumn = Narrow<Wire.KanbanColumnDto, { role: "queued" | "active" | "review" | "done" }>;
 
 export interface OpsState {
   version: 2;
@@ -687,59 +416,25 @@ export interface OpsState {
 
 export type ProjectDocumentKind = "kanban" | "prd" | "tdd";
 
-export interface ProjectDocument {
+export type ProjectDocument = Narrow<Wire.ProjectDocumentDto, {
   kind: ProjectDocumentKind;
-  path: string;
-  exists: boolean;
-  content: string;
-  revision: string;
   format: "missing" | "markdown" | "importable" | "wheeljack-v1";
-  warnings: string[];
   board?: {
     version: 1;
     columns: KanbanColumn[];
     cards: Array<Pick<OpsCard, "id" | "columnId" | "title" | "detail" | "assignee" | "priority" | "definitionOfDone" | "constraints" | "verificationCommand" | "reviewPolicy">>;
   };
-}
+}>;
 
-export interface ProjectDocuments {
-  projectPath: string;
-  documents: Record<ProjectDocumentKind, ProjectDocument>;
-}
+export type ProjectDocuments = Narrow<Wire.ProjectDocumentsDto, { documents: Record<ProjectDocumentKind, ProjectDocument> }>;
 
-export interface ProjectDocumentWrite {
-  kind: ProjectDocumentKind;
-  content: string;
-  expectedRevision: string;
-}
+export type ProjectDocumentWrite = Narrow<Wire.ProjectDocumentWriteDto, { kind: ProjectDocumentKind }>;
 
-export interface ProjectDocumentWritePreview {
-  previewId: string;
-  confirmationToken: string;
-  diff: string;
-  writes: ProjectDocumentWrite[];
-  requiresConfirmation: boolean;
-}
+export type ProjectDocumentWritePreview = Narrow<Wire.ProjectDocumentsWritePreviewDto, { writes: ProjectDocumentWrite[] }>;
 
-export interface CoordinationEvent {
-  id: string;
-  callsign: string;
-  task: string;
-  taskId?: string;
-  status: string;
-  expectedFiles: string[];
-  note?: string;
-  handoff?: string;
-  timestamp: string;
-  runId?: string;
-  progress?: OpsRunProgress;
-}
+export type CoordinationEvent = Wire.CoordinationBoardEventDto;
 
-export interface CoordinationEvents {
-  events: CoordinationEvent[];
-  cursors: Record<string, number>;
-  warnings: string[];
-}
+export type CoordinationEvents = Narrow<Wire.CoordinationBoardEventsResponse, { events: CoordinationEvent[] }>;
 
 export type UtilityPanelTab = "inbox" | "git" | "history";
 
@@ -770,27 +465,18 @@ export interface UiPreferences {
   showAgentRail: boolean;
 }
 
-export interface AgentImageAttachment {
-  path: string;
-  fileName: string;
-  mimeType: string;
-}
+export type AgentImageAttachment = Wire.AgentChatImageDto;
 
 export type AgentAutonomyMode = "allow" | "ask" | "deny";
 
-export interface AgentAutonomyPolicy {
-  enabled: boolean;
+export type AgentAutonomyPolicy = Narrow<Wire.AgentAutonomyPolicyDto, {
   listAgents: AgentAutonomyMode;
   sendMessage: AgentAutonomyMode;
   spawnAgent: AgentAutonomyMode;
   handoffTask: AgentAutonomyMode;
   requestReview: AgentAutonomyMode;
   resolveFileConflict: AgentAutonomyMode;
-  maxDepth: number;
-  maxChildrenPerAgent: number;
-  maxConcurrentAgents: number;
-  maxActionsPerMinute: number;
-}
+}>;
 
 export interface AgentControlRequest {
   id: string;
@@ -802,72 +488,19 @@ export interface AgentControlRequest {
   files?: string[];
 }
 
-export interface AgentControlAuthorization {
-  requestId: string;
-  action: AgentControlRequest["action"];
-  decision: AgentAutonomyMode;
-  reason: string;
-  sourceDepth: number;
-  nextDepth: number;
-  targetNodeId?: string;
-}
+export type AgentControlAuthorization = Narrow<Wire.AgentControlAuthorizationDto, { action: AgentControlRequest["action"]; decision: AgentAutonomyMode }>;
 
-export interface AgentControlAudit {
-  id: number;
-  requestId: string;
-  action: AgentControlRequest["action"];
-  status: string;
-  message: string;
-  sourceSessionId: string;
-  sourceNodeId: string;
-  sourceTitle: string;
-  targetNodeId?: string;
-  childNodeId?: string;
-  createdAt: string;
-}
+export type AgentControlAudit = Narrow<Wire.AgentControlAuditDto, { action: AgentControlRequest["action"] }>;
 
-export interface OpsStateRecord {
-  canvasId: string;
-  projectId: string;
-  revision: number;
-  state: OpsState;
-  updatedAt: string;
-}
+export type OpsStateRecord = Narrow<Wire.OpsStateRecord, { state: OpsState }>;
 
-export interface ProjectOpsStateRecord {
-  projectId: string;
-  revision: number;
-  state: OpsState;
-  updatedAt: string;
-}
+export type ProjectOpsStateRecord = Narrow<Wire.ProjectOpsStateRecord, { state: OpsState }>;
 
-export interface OpsSchedulerConfig {
-  projectId: string;
-  canvasId: string;
-  enabled: boolean;
-  paused: boolean;
-  concurrencyLimit: number;
-  adapterId?: string;
-  updatedAt: string;
-}
+export type OpsSchedulerConfig = Wire.OpsSchedulerConfig;
 
-export interface OpsTaskLease {
-  id: string;
-  projectId: string;
-  canvasId: string;
-  taskId: string;
-  state: "pending" | "claimed" | "completed" | "released" | "failed" | "expired";
-  ownerId?: string;
-  adapterId?: string;
-  leasedAt: string;
-  expiresAt: string;
-}
+export type OpsTaskLease = Wire.OpsTaskLease;
 
-export interface AgentInteractionChoice {
-  id: string;
-  label: string;
-  description?: string;
-}
+export type AgentInteractionChoice = Wire.AgentInteractionChoiceDto;
 
 export interface AgentMessage {
   id: string;
@@ -899,59 +532,13 @@ export interface AgentParseResult {
   active: boolean;
 }
 
-export interface TerminalCursor {
-  row: number;
-  col: number;
-  visible: boolean;
-  shape: string;
-  blinking: boolean;
-}
+export type TerminalCursor = Wire.TerminalCursor;
 
-export interface TerminalRun {
-  column: number;
-  cellWidth: number;
-  text: string;
-  fg: string;
-  bg: string;
-  flags: number;
-  bold: boolean;
-  italic: boolean;
-  underline: boolean;
-  inverse: boolean;
-  dim: boolean;
-}
+export type TerminalRun = Wire.TerminalRun;
 
-export interface TerminalRow {
-  index: number;
-  runs: TerminalRun[];
-}
+export type TerminalRow = Wire.TerminalRow;
 
-export interface TerminalFrame {
-  sessionId: string;
-  rows: number;
-  cols: number;
-  cursor: TerminalCursor;
-  altScreen: boolean;
-  mouseReporting: boolean;
-  sgrMouse: boolean;
-  mouseDrag: boolean;
-  mouseMotion: boolean;
-  alternateScroll: boolean;
-  applicationCursor: boolean;
-  applicationKeypad: boolean;
-  bracketedPaste: boolean;
-  focusEvents: boolean;
-  insertMode: boolean;
-  lineWrap: boolean;
-  originMode: boolean;
-  kittyKeyboard: boolean;
-  viewportOffset: number;
-  scrollbackLineCount: number;
-  scrollbackLimit: number;
-  gridRows?: TerminalRow[];
-  dirtyRows?: TerminalRow[];
-  metrics?: { frameBuildMs: number };
-}
+export type TerminalFrame = Wire.TerminalFrame;
 
 export interface PaneRuntime {
   nodeId: string;
@@ -970,8 +557,6 @@ export interface PaneRuntime {
   status: string;
   intent?: AgentSessionIntent;
   promptDeliveries?: PromptDelivery[];
-  frame?: TerminalFrame;
-  frameReceivedAt?: number;
   transcript: string;
   structuredLines: string[];
   messages: AgentMessage[];
@@ -982,16 +567,12 @@ export interface PaneRuntime {
   historyLoading?: boolean;
 }
 
-export type SplitAxis = "columns" | "rows";
+export type TerminalSearchMatch = Wire.TerminalSearchMatch;
 
-export type LayoutMode = "auto" | "manual";
+export type TerminalSearchResult = Wire.TerminalSearchResult;
 
-export type SplitNode =
-  | { type: "leaf"; paneId: string }
-  | {
-      type: "split";
-      axis: SplitAxis;
-      ratio: number;
-      first: SplitNode;
-      second: SplitNode;
-    };
+export type SplitAxis = Wire.CanvasSplitAxisDto;
+
+export type LayoutMode = Wire.CanvasLayoutModeDto;
+
+export type SplitNode = Wire.CanvasSplitNodeDto;

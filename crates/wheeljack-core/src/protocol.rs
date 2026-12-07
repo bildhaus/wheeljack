@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct CoreRequest {
     #[serde(default, rename = "protocolVersion")]
     pub(crate) protocol_version: Option<u32>,
@@ -13,23 +14,30 @@ pub(crate) struct CoreRequest {
 }
 
 #[derive(Debug, Serialize)]
-struct CoreResponse {
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct CoreResponse {
     #[serde(skip_serializing_if = "Option::is_none", rename = "protocolVersion")]
+    #[cfg_attr(test, ts(optional))]
     protocol_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "requestId")]
+    #[cfg_attr(test, ts(optional))]
     request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     sequence: Option<u64>,
     id: String,
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     payload: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     error: Option<ResponseError>,
 }
 
 #[derive(Debug, Serialize)]
-struct ResponseError {
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct ResponseError {
     message: String,
     code: String,
 }

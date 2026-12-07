@@ -5,6 +5,7 @@ const PROVENANCE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESULT_MESSAGE_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AdapterUpdatePlan {
     pub(crate) adapter_id: String,
@@ -20,6 +21,7 @@ pub(crate) struct AdapterUpdatePlan {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AdapterUpdateSkip {
     pub(crate) adapter_id: String,
@@ -28,6 +30,7 @@ pub(crate) struct AdapterUpdateSkip {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AdapterUpdateCatalog {
     pub(crate) updates: Vec<AdapterUpdatePlan>,
@@ -35,6 +38,7 @@ pub(crate) struct AdapterUpdateCatalog {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AdapterUpdateResult {
     pub(crate) adapter_id: String,

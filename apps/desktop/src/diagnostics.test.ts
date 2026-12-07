@@ -1,3 +1,4 @@
+import { adapterProbe } from "./testFixtures";
 import { describe, expect, test } from "vitest";
 
 import { createDiagnosticsReport } from "./diagnostics";
@@ -14,14 +15,14 @@ describe("diagnostics report", () => {
       supportsStructured: true,
       supportedApprovalPolicies: ["on-request"],
       secretToken: "do-not-copy",
-      probe: {
+      probe: adapterProbe({
         adapterId: "codex",
         authStatus: "signed-in",
         verificationStatus: "verified",
         verifiedArgs: [],
         message: "CLI failed with token do-not-copy-from-message",
         checkedAt: "2026-07-29T00:00:00Z",
-      },
+      }),
     } as Adapter;
     const runtime = {
       nodeId: "node",

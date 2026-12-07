@@ -1,3 +1,4 @@
+import type * as Wire from "./generated/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { callCore } from "./core";
 
@@ -12,30 +13,11 @@ export type UpdateStatus =
   | "disabled"
   | "error";
 
-export interface UpdateInfo {
-  version: string;
-  notes?: string;
-  publishedAt?: string;
-  platform: string;
-  assetName: string;
-  downloadUrl: string;
-  sha256: string;
-  size?: number;
-}
+export type UpdateInfo = Wire.UpdateInfoDto;
 
-interface UpdateCheck {
-  currentVersion: string;
-  update?: UpdateInfo;
-  message: string;
-}
+type UpdateCheck = Pick<Wire.UpdaterStatusDto, "currentVersion" | "update" | "message">;
 
-export interface UpdateDownload {
-  version: string;
-  assetName: string;
-  updatePath: string;
-  signatureStatus: string;
-  message: string;
-}
+export type UpdateDownload = Wire.UpdaterDownloadDto;
 
 export interface UpdateProgress {
   phase: string;
@@ -165,8 +147,8 @@ export function installedReleaseAfterHealth(
   if (!state.update || !updateVersionsMatch(state.update.version, installedVersion)) return undefined;
   return {
     version: state.update.version,
-    notes: state.update.notes,
-    publishedAt: state.update.publishedAt,
+    notes: state.update.notes ?? undefined,
+    publishedAt: state.update.publishedAt ?? undefined,
   };
 }
 
@@ -245,7 +227,7 @@ export function useUpdater(
           ...current,
           status: checked.update ? "available" : "up-to-date",
           lastCheckedAt: checkedAt,
-          update: checked.update,
+          update: checked.update ?? undefined,
           updatePath: undefined,
           signatureStatus: undefined,
           error: undefined,

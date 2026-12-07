@@ -88,3 +88,7 @@ settings. wheeljack enforces the selected policy and records the request and
 result in Autonomy history. New profiles allow agent discovery automatically;
 messaging, spawning children, handoff, review, and conflict resolution default
 to **Ask every time** because approved actions can create provider usage.
+
+Profiles created by older versions may still allow all of these automatically.
+wheeljack asks once whether to keep that or switch to **Ask every time**; the
+choice is yours and is not asked again.

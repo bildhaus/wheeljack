@@ -293,6 +293,75 @@ fn terminal_viewport_returns_authoritative_styled_scrollback() {
 }
 
 #[test]
+fn terminal_search_finds_matches_across_scrollback_with_absolute_lines() {
+    let mut terminal =
+        TerminalModel::new("session_search".to_string(), 3, 20, Arc::new(NullEventSink));
+    terminal.feed(b"alpha Needle\r\nbeta\r\nneedle and NEEDLE\r\ndelta\r\nlast needle");
+
+    let insensitive = terminal.search("needle", false);
+    assert_eq!(insensitive.scrollback_line_count, 2);
+    assert_eq!(insensitive.rows, 3);
+    assert!(!insensitive.truncated);
+    assert_eq!(
+        insensitive.matches,
+        vec![
+            TerminalSearchMatch {
+                line: 0,
+                start_col: 6,
+                end_col: 11
+            },
+            TerminalSearchMatch {
+                line: 2,
+                start_col: 0,
+                end_col: 5
+            },
+            TerminalSearchMatch {
+                line: 2,
+                start_col: 11,
+                end_col: 16
+            },
+            TerminalSearchMatch {
+                line: 4,
+                start_col: 5,
+                end_col: 10
+            },
+        ]
+    );
+
+    let sensitive = terminal.search("NEEDLE", true);
+    assert_eq!(
+        sensitive.matches,
+        vec![TerminalSearchMatch {
+            line: 2,
+            start_col: 11,
+            end_col: 16
+        }]
+    );
+    assert!(terminal.search("   ", false).matches.is_empty());
+    assert!(terminal.search("absent", false).matches.is_empty());
+}
+
+#[test]
+fn terminal_search_reports_cell_columns_for_wide_characters() {
+    let mut terminal = TerminalModel::new(
+        "session_search_wide".to_string(),
+        2,
+        20,
+        Arc::new(NullEventSink),
+    );
+    terminal.feed("界a界".as_bytes());
+    // Each wide character owns two cells: 界 at 0-1, a at 2, 界 at 3-4.
+    assert_eq!(
+        terminal.search("a界", false).matches,
+        vec![TerminalSearchMatch {
+            line: 0,
+            start_col: 2,
+            end_col: 4
+        }]
+    );
+}
+
+#[test]
 fn pty_spawn_runs_command_and_emits_terminal_frame() {
     let sink = Arc::new(RecordingSink::default());
     let core = Core::new(test_init("pty-spawn"), sink.clone()).expect("core");
@@ -332,6 +401,74 @@ fn pty_spawn_runs_command_and_emits_terminal_frame() {
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn pty_spawn_identifies_the_terminal_to_child_processes() {
+    let sink = Arc::new(RecordingSink::default());
+    let core = Core::new(test_init("pty-terminal-identity"), sink.clone()).expect("core");
+    let cwd = temp_dir("pty-terminal-identity-cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let spawned: Value = serde_json::from_str(
+        &core.call_json(
+            &json!({
+                "id": "identity",
+                "command": "pty_spawn",
+                "payload": {
+                    "adapterId": "verification",
+                    "shellCommand": "printf '%s|%s|%s' \"$TERM\" \"$COLORTERM\" \"$TERM_PROGRAM\" > identity.txt",
+                    "cwd": cwd
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(spawned["ok"], true);
+    let session_id = spawned["payload"]["id"].as_str().unwrap();
+    assert_eq!(wait_for_pty_exit(&sink, session_id)["exitCode"], 0);
+    assert_eq!(
+        fs::read_to_string(cwd.join("identity.txt")).unwrap(),
+        "xterm-256color|truecolor|wheeljack"
+    );
+}
+
+#[test]
+fn terminal_frames_take_the_pre_serialized_event_path() {
+    #[derive(Default)]
+    struct JsonSink {
+        structured: Mutex<Vec<String>>,
+        serialized: Mutex<Vec<(String, String)>>,
+    }
+    impl EventSink for JsonSink {
+        fn emit(&self, event: &str, _payload: &Value) {
+            self.structured.lock().unwrap().push(event.to_string());
+        }
+        fn emit_json(&self, event: &str, payload_json: &str) {
+            self.serialized
+                .lock()
+                .unwrap()
+                .push((event.to_string(), payload_json.to_string()));
+        }
+    }
+    let sink = JsonSink::default();
+    let mut model = TerminalModel::new("session-json".to_string(), 4, 20, Arc::new(NullEventSink));
+    emit_terminal_frame(&sink, model.feed(b"hello"));
+
+    assert!(sink.structured.lock().unwrap().is_empty());
+    let serialized = sink.serialized.lock().unwrap();
+    assert_eq!(serialized.len(), 1);
+    assert_eq!(serialized[0].0, "terminal:frame");
+    let frame: Value = serde_json::from_str(&serialized[0].1).unwrap();
+    assert_eq!(frame["sessionId"], "session-json");
+    assert_eq!(
+        frame["gridRows"][0]["runs"][0]["text"]
+            .as_str()
+            .unwrap()
+            .trim_end(),
+        "hello"
+    );
 }
 
 #[test]

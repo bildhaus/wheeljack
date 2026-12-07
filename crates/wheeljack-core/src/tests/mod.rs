@@ -5,6 +5,7 @@ mod agent_control;
 mod agent_protocol;
 mod attachment_storage;
 mod bento;
+mod bindings;
 mod bots;
 mod canvas;
 mod coordination;

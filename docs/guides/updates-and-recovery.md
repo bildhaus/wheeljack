@@ -28,6 +28,12 @@ Every public package has a SHA-256 sidecar and is covered by the aggregate
 Missing packages, checksums, mismatched bytes, cancelled downloads, and install
 failures must not replace the running application.
 
+A signed installation also checks who signed the download. It refuses an update
+that is unsigned, and on macOS one signed by a different Developer ID team than
+the running app. Unsigned builds, including the current Windows portable
+executable and development builds, have no publisher to compare against and rely
+on the checksum alone.
+
 ## Health check and rollback
 
 After replacement, the new app must launch and acknowledge a healthy UI. If it

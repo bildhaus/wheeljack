@@ -1,79 +1,22 @@
-export interface UsageAmounts {
-  costNanoUsd: number;
-  inputTokens: number;
-  outputTokens: number;
-  reasoningTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  pricedRecords: number;
-  unpricedRecords: number;
-}
+import type * as Wire from "./generated/core";
 
-export interface UsageBreakdown {
-  key: string;
-  label: string;
-  totals: UsageAmounts;
-}
+export type UsageAmounts = Wire.UsageAmounts;
 
-export interface UsageDailyPoint {
-  day: string;
-  totals: UsageAmounts;
-}
+export type UsageBreakdown = Wire.UsageBreakdown;
 
-export interface UsageSessionRow {
-  sessionId: string;
-  nodeId: string;
-  nodeTitle: string;
-  adapterId: string;
-  providerId: string;
-  modelId?: string;
-  projectId?: string;
-  projectName?: string;
-  cwd: string;
-  status: string;
-  startedAt: string;
-  lastOccurredAt: string;
-  totals: UsageAmounts;
-}
+export type UsageDailyPoint = Wire.UsageDailyPoint;
 
-export interface UsagePendingProfile {
-  adapterId: string;
-  providerId: string;
-  recordCount: number;
-}
+export type UsageSessionRow = Wire.UsageSessionRow;
 
-export interface UsageCoverage {
-  unpricedRecords: number;
-  excludedSubscriptionRecords: number;
-  unknownRecords: number;
-  unsupportedSessions: number;
-  supportedSessionsWithoutUsage: number;
-  pendingProfiles: UsagePendingProfile[];
-}
+export type UsagePendingProfile = Wire.UsagePendingProfile;
 
-export interface UsageFilterOption {
-  key: string;
-  label: string;
-}
+export type UsageCoverage = Wire.UsageCoverage;
 
-export interface UsageFilterOptions {
-  adapters: UsageFilterOption[];
-  providers: UsageFilterOption[];
-  models: UsageFilterOption[];
-  projects: UsageFilterOption[];
-}
+export type UsageFilterOption = Wire.UsageFilterOption;
 
-export interface UsageDashboard {
-  totals: UsageAmounts;
-  daily: UsageDailyPoint[];
-  providers: UsageBreakdown[];
-  models: UsageBreakdown[];
-  projects: UsageBreakdown[];
-  sessions: UsageSessionRow[];
-  nextCursor?: string;
-  coverage: UsageCoverage;
-  options: UsageFilterOptions;
-}
+export type UsageFilterOptions = Wire.UsageFilterOptions;
+
+export type UsageDashboard = Wire.UsageDashboard;
 
 export interface UsageFilters {
   from?: string;

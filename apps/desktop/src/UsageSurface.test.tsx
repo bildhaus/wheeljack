@@ -25,6 +25,7 @@ function dashboard(pending = true): UsageDashboard {
     providers: [{ key: "openrouter", label: "openrouter", totals: amounts }],
     models: [{ key: "model-a", label: "model-a", totals: amounts }],
     projects: [{ key: "project-1", label: "wheeljack", totals: amounts }],
+    nextCursor: null,
     sessions: [{
       sessionId: "session-1",
       nodeId: "node-1",

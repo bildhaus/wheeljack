@@ -1,3 +1,4 @@
+import { adapterProbe } from "./testFixtures";
 import {
   adapterReadinessLabel,
   canVerifyAdapter,
@@ -25,7 +26,7 @@ describe("coding-agent readiness", () => {
   test("requires authentication and verification when the probe exposes repair guidance", () => {
     const signedOut: Adapter = {
       ...installed,
-      probe: {
+      probe: adapterProbe({
         adapterId: installed.id,
         authStatus: "unauthenticated",
         verificationStatus: "unverified",
@@ -33,7 +34,7 @@ describe("coding-agent readiness", () => {
         repairCommand: "codex login",
         message: "Sign in to Codex.",
         checkedAt: "now",
-      },
+      }),
     };
     expect(isAdapterReady(signedOut)).toBe(false);
     expect(canVerifyAdapter(signedOut)).toBe(false);
@@ -41,10 +42,10 @@ describe("coding-agent readiness", () => {
 
     const unverified: Adapter = {
       ...signedOut,
-      probe: {
+      probe: adapterProbe({
         ...signedOut.probe!,
         authStatus: "authenticated",
-      },
+      }),
     };
     expect(isAdapterReady(unverified)).toBe(false);
     expect(canVerifyAdapter(unverified)).toBe(true);
@@ -52,10 +53,10 @@ describe("coding-agent readiness", () => {
 
     const failed = {
       ...unverified,
-      probe: {
+      probe: adapterProbe({
         ...unverified.probe!,
         verificationStatus: "failed",
-      },
+      }),
     };
     expect(isAdapterReady(failed)).toBe(false);
     expect(adapterReadinessLabel(failed)).toBe("Failed");
@@ -70,10 +71,10 @@ describe("coding-agent readiness", () => {
 
     const verified: Adapter = {
       ...unverified,
-      probe: {
+      probe: adapterProbe({
         ...unverified.probe!,
         verificationStatus: "verified",
-      },
+      }),
     };
     expect(isAdapterReady(verified)).toBe(true);
     expect(adapterReadinessLabel(verified)).toBe("Ready");
@@ -92,14 +93,14 @@ describe("coding-agent readiness", () => {
     const pi = {
       ...installed,
       id: "pi-coding-agent",
-      probe: {
+      probe: adapterProbe({
         adapterId: "pi-coding-agent",
         authStatus: "unknown",
         verificationStatus: "untested",
         verifiedArgs: [],
         message: "Authentication cannot be probed for this adapter.",
         checkedAt: "now",
-      },
+      }),
     };
     expect(isAdapterReady(pi)).toBe(false);
     expect(canVerifyAdapter(pi)).toBe(true);
@@ -109,14 +110,14 @@ describe("coding-agent readiness", () => {
   test("invalidates readiness when launch arguments differ from the verified profile", () => {
     const verified = {
       ...installed,
-      probe: {
+      probe: adapterProbe({
         adapterId: installed.id,
         authStatus: "authenticated",
         verificationStatus: "verified",
         verifiedArgs: ["--model", "one"],
         message: "Verified.",
         checkedAt: "now",
-      },
+      }),
     };
 
     expect(isAdapterReady(verified, ["--model", "one"])).toBe(true);

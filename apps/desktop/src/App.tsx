@@ -9,7 +9,6 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import Markdown from "react-markdown";
 import { Toast } from "radix-ui";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke, isTauri } from "@tauri-apps/api/core";
@@ -27,7 +26,6 @@ import { Textarea } from "./components/ui/textarea";
 import { applyDownloadedUpdate, callCore, closeAfterFlush, completeUiSmoke, completeUpdateHealth, connectCore, legacyWindowsUiPreferences, uiSmokeAutoClose, uiSmokeEnabled, uiSmokeUpdateMode } from "./core";
 import { adapterReadinessLabel, canVerifyAdapter, isAdapterReady } from "./adapterReadiness";
 import { reserveAgentCallsign, resolveAgentLabel } from "./agentIdentity";
-import { safeAgentToken } from "./agentModels";
 import {
   nodeDataWithAgentComposition,
   type AgentCompositionState,
@@ -68,6 +66,8 @@ export {
   supportsAgentTurnCancel,
 } from "./agentRuntime";
 import { currentRuntimes, setRuntimes, useRuntimes } from "./state/runtimesStore";
+import { sendPaneCommand } from "./state/paneCommands";
+import { clearTerminalFrames, publishTerminalFrame } from "./state/terminalFrames";
 import {
   canvasRef,
   canvasesRef,
@@ -139,17 +139,16 @@ import {
   botStandingPrompt,
   matchingSavedBot,
   specialistSnapshot,
-  specialistSuggestion,
 } from "./bots";
 import type { SpecialistDialogAction, SpecialistDialogRequest, SpecialistReadiness } from "./SpecialistProposalDialog";
 import { RunStateBadge } from "./RunStateBadge";
-import { resolveRunState, visibleRunStateDetail } from "./runState";
+import { visibleRunStateDetail } from "./runState";
 import { CommandPalette, type CommandPaletteItem } from "./CommandPalette";
 import { ProviderMark } from "./ProviderMark";
 import { DotMatrixLoader } from "./DotMatrixLoader";
 import { createDiagnosticsReport } from "./diagnostics";
 import type { UsageSessionRow } from "./usage";
-import { opsActiveFileConflicts, opsAutomaticFileConflictInstructions, opsCanCompleteWithOverride, opsCardParticipantIds, opsCurrentCardForAgent, opsDecompositionHasCycle, opsDispatchableDecompositionKeys, opsFileConflictDirectiveIsCurrent, opsResolveFileConflict, opsStatusAttentionReason, opsVerificationApproval, opsVerificationContractIssues } from "./opsPresence";
+import { opsActiveFileConflicts, opsAutomaticFileConflictInstructions, opsCanCompleteWithOverride, opsCardParticipantIds, opsCurrentCardForAgent, opsDispatchableDecompositionKeys, opsFileConflictDirectiveIsCurrent, opsResolveFileConflict, opsStatusAttentionReason, opsVerificationApproval, opsVerificationContractIssues } from "./opsPresence";
 import { addDocumentStarterTasks } from "./opsStarterTasks";
 import { taskWorktreeCleanupPrompt } from "./taskWorktrees";
 import { createStickerLensScene, StickerLensBackground, type StickerLensScene } from "./StickerLensBackground";
@@ -186,8 +185,7 @@ import {
   type PanePlacement,
 } from "./splitTree";
 import { Activity, Bell, Briefcase, CheckIcon, ChevronRight, ChevronsLeft, ChevronsRight, Columns2, FileCode2, Folder, GitBranch, History, Home, LayoutDashboard, MonitorCog, MoreHorizontal, Plus, RefreshCw, Square, Terminal, Trash2, X } from "./SargamIcon";
-import { builtInThemes, themeCss, validateTheme } from "./theme";
-import { agentEffortOptions } from "./types";
+import { themeCss } from "./theme";
 import { useUpdater, type UpdateDownload, type UpdateProgress } from "./updater";
 import { UpdateReleaseNotesSheet } from "./UpdaterPresentation";
 import {
@@ -213,7 +211,6 @@ import type {
   AgentMessage,
   AgentParseResult,
   AgentProfile,
-  AgentSpecialistSuggestion,
   Canvas,
   CanvasNode,
   BotProfile,
@@ -239,9 +236,7 @@ import type {
   OpsState,
   OpsSteeringDirective,
   ProjectOpsStateRecord,
-  OpsSchedulerConfig,
   OpsTaskLease,
-  OpsTaskEvent,
   PaneRuntime,
   PromptDelivery,
   Project,
@@ -253,23 +248,72 @@ import type {
   RouteExecuteResult,
   RoutePreview,
   Session,
+  SessionHistoryItem,
   SessionSearchResult,
-  SessionTranscriptPage,
   SplitNode,
   TerminalFrame,
   UiPreferences,
   UtilityPanelTab,
 } from "./types";
 
-interface GateMetrics {
-  events: number;
-  protocolUpdates: number;
-  sequenceGaps: number;
-  framePaints: number[];
-  inputPaints: number[];
-  resizePaints: number[];
-  coreFrameBuilds: number[];
-  startedAt: number;
+import {
+  AGENT_AUTONOMY_MUTATING_ACTIONS,
+  agentAutonomyNeedsReview,
+  agentAutonomyPolicyFromSettings,
+  agentLaunchArgs,
+  agentLaunchConfig,
+  agentProfilesFromSettings,
+  agentProjectAccessConfig,
+  agentReadinessArgs,
+  defaultAgentAutonomyPolicy,
+  defaultAgentProfiles,
+  normalizeAgentAutonomyPolicy,
+  staleAdapterAfterProfileChange,
+  supportsAskIntent,
+  validAgentProfilePatch,
+} from "./agentSettings";
+import {
+  agentTaskCardsFromProposal,
+  opsDecompositionTaskId,
+  opsDecompositionTaskPrompt,
+  parseAgentControlRequests,
+  parseAgentTaskCardProposals,
+  parseOpsDecompositionProposal,
+  parseProjectDocumentProposals,
+  type AgentProjectDocumentProposal,
+  type AgentTaskCardProposal,
+} from "./agentProposals";
+import {
+  normalizeLegacyWindowsPreferences,
+  normalizeUiScale,
+  preferencesFromSettings,
+  resolvedTheme,
+  utilityPanelSelection,
+} from "./uiPreferences";
+import {
+  appendOpsTaskEvent,
+  applyCoordinationEvents,
+  applyOpsOrchestration,
+  applyOpsPauseRequest,
+  normalizeOpsAgentIdentities,
+  opsAgentAliases,
+  rollbackOptimisticOpsAgentStart,
+  type OpsAgentRole,
+} from "./opsCoordination";
+import { ProjectDocumentReviewDialog, projectDocumentName, type PendingDocumentWrite } from "./ProjectDocumentReviewDialog";
+import { useTerminalMetrics } from "./useTerminalMetrics";
+import { message, numberValue, stringValue } from "./values";
+
+// These helpers lived in this file; tests and surfaces still import them from here.
+export * from "./agentProposals";
+export * from "./agentSettings";
+export * from "./uiPreferences";
+export * from "./opsCoordination";
+export { parseProjectDocumentDiff } from "./ProjectDocumentReviewDialog";
+
+/** Session history rows. The core stores intent as text; the shell knows its two values. */
+function listSessions(limit: number): Promise<SessionHistoryItem[]> {
+  return callCore("session_list", { limit }).then((rows) => rows as SessionHistoryItem[]);
 }
 
 function DevToolsContextItem() {
@@ -284,13 +328,6 @@ interface ConfirmationRequest {
   resolve: (confirmed: boolean) => void;
 }
 
-interface PendingDocumentWrite {
-  title: string;
-  projectPath: string;
-  writes: ProjectDocumentWrite[];
-  preview: ProjectDocumentWritePreview;
-}
-
 interface AgentDocumentRequest {
   requestId: string;
   kind: ProjectDocumentKind | "bundle";
@@ -299,36 +336,12 @@ interface AgentDocumentRequest {
   timeout: number;
 }
 
-export interface AgentTaskCardDraft {
-  key: string;
-  title: string;
-  detail: string;
-  priority: "low" | "normal" | "high";
-  definitionOfDone: string;
-  constraints: string;
-  verificationCommand: string;
-  reviewPolicy: "human" | "agent" | "either";
-  dependencyKeys: string[];
-  existingDependencyIds: string[];
-  workerSpecialist?: AgentSpecialistSuggestion;
-  reviewerSpecialist?: AgentSpecialistSuggestion;
-}
-
-export interface AgentTaskCardProposal {
-  requestId: string;
-  cards: AgentTaskCardDraft[];
-}
-
 interface AgentTaskCardRequest {
   requestId: string;
   timeout: number;
   resolve: (count: number) => void;
   reject: (cause: Error) => void;
 }
-
-type AgentProjectDocumentProposal =
-  | { requestId: string; kind: ProjectDocumentKind; content: string }
-  | { requestId: string; documents: Record<ProjectDocumentKind, string> };
 
 export function mergeAgentProjectDocumentProposal(
   requestId: string,
@@ -382,7 +395,6 @@ interface BotSpawnContext {
   profile?: BotProfile;
 }
 
-type OpsAgentRole = "worker" | "reviewer";
 
 interface SpecialistDialogState extends SpecialistDialogRequest {
   launch?: {
@@ -407,16 +419,7 @@ interface ErrorToast {
   open: boolean;
 }
 
-const freshMetrics = (): GateMetrics => ({
-  events: 0,
-  protocolUpdates: 0,
-  sequenceGaps: 0,
-  framePaints: [],
-  inputPaints: [],
-  resizePaints: [],
-  coreFrameBuilds: [],
-  startedAt: performance.now(),
-});
+const hydratedTerminalFrames = new WeakMap<Record<string, PaneRuntime>, Map<string, TerminalFrame>>();
 
 export const DESKTOP_ONBOARDING_VERSION = 1;
 const AGENT_ADAPTER_STORAGE_KEY = "wheeljack.agentAdapter";
@@ -517,6 +520,17 @@ export function App() {
   const [shortcuts, setShortcuts] = useState<ShortcutBindings>({ ...defaultShortcutBindings });
   const [compactWindow, setCompactWindow] = useState(false);
   const [smokeDiagnostics, setSmokeDiagnostics] = useState(false);
+  const {
+    summary: metricSummary,
+    recordEvent: recordMetricEvent,
+    recordProtocolUpdate,
+    recordCoreFrameBuild,
+    recordInputSent,
+    recordPaint,
+    recordResizePaint,
+    refresh: refreshMetrics,
+    reset: resetMetrics,
+  } = useTerminalMetrics(import.meta.env.DEV || smokeDiagnostics);
   const [updateSmokeMode, setUpdateSmokeMode] = useState<"healthy" | "rollback" | null>(null);
   const [reviewCard, setReviewCard] = useState<OpsCard>();
   const [reviewEvidenceReady, setReviewEvidenceReady] = useState(false);
@@ -535,6 +549,8 @@ export function App() {
   const [startupReady, setStartupReady] = useState(false);
   const [safeStartupActive, setSafeStartupActive] = useState(false);
   const [recoveryNoticeOpen, setRecoveryNoticeOpen] = useState(false);
+  const [autonomyReviewPending, setAutonomyReviewPending] = useState(false);
+  const autonomyReviewPendingRef = useRef(false);
   const [onboardingVersion, setOnboardingVersion] = useState<number>();
   const [resettingPreferences, setResettingPreferences] = useState(false);
   const [preferencesStatus, setPreferencesStatus] = useState("");
@@ -552,8 +568,6 @@ export function App() {
     setErrorToasts((current) => current.map((item) => item.id === toast.id ? { ...item, open: false } : item));
     setCurrentError((current) => current === toast.message ? "" : current);
   }, []);
-  const [metricVersion, setMetricVersion] = useState(0);
-  const sequenceRef = useRef<number | undefined>(undefined);
   const parseTimersRef = useRef<Record<string, number>>({});
   const pendingParsesRef = useRef<Record<string, { runtime: PaneRuntime; lines: string[] }>>({});
   const parseVersionsRef = useRef<Record<string, number>>({});
@@ -594,8 +608,6 @@ export function App() {
   const autoCloseTaskAgentQueueRef = useRef<Promise<void>>(Promise.resolve());
   const steeringDeliveryIdsRef = useRef(new Set<string>());
   const pendingAgentCallsignsRef = useRef(new Set<string>());
-  const metricsRef = useRef(freshMetrics());
-  const inputSentAtRef = useRef<Record<string, number>>({});
   const writeQueuesRef = useRef<Record<string, Promise<void>>>({});
   const agentCompositionTimersRef = useRef<Record<string, number>>({});
   const pendingAgentCompositionsRef = useRef<Record<string, {
@@ -704,9 +716,9 @@ export function App() {
       const projectReady = await waitForUi(() => Boolean(
         document.querySelector('button.wj-nav-item[aria-label="Smoke recovery"]:not(:disabled)'),
       ));
-      const smokeProjects = await callCore<Project[]>("project_list", {}).catch(() => []);
+      const smokeProjects = await callCore("project_list", {}).catch(() => []);
       const smokeCanvases = (await Promise.all(smokeProjects.map((item) =>
-        callCore<Canvas[]>("canvas_list_project", { projectId: item.id }).catch(() => []),
+        callCore("canvas_list_project", { projectId: item.id }).catch(() => []),
       ))).flat();
       const recoveryStored = smokeCanvases.some((item) =>
         item.nodes.some((node) => nodeTranscript(node.data).includes("wheeljack smoke restart recovery")),
@@ -744,7 +756,7 @@ export function App() {
         [...document.querySelectorAll('[aria-label="Terminal output"]')].some((node) =>
           node.textContent?.includes("WHEELJACK_NATIVE_UI_SMOKE")),
       );
-      const recoveredSessions = await callCore<Session[]>("session_list", { limit: 10 }).catch(() => []);
+      const recoveredSessions = await listSessions(10).catch(() => []);
       const recoveredCount = recoveredSessions.filter((session) => session.status === "disconnected").length;
       setSurface("settings");
       const settingsReady = await waitForUi(() =>
@@ -994,15 +1006,7 @@ export function App() {
 
   const handleCoreEvent = useCallback(
     (envelope: CoreEventEnvelope) => {
-      const metrics = metricsRef.current;
-      metrics.events++;
-      if (
-        sequenceRef.current !== undefined &&
-        envelope.sequence !== sequenceRef.current + 1
-      ) {
-        metrics.sequenceGaps++;
-      }
-      sequenceRef.current = envelope.sequence;
+      recordMetricEvent(envelope.sequence);
       if (envelope.event === "updater:progress") {
         updater.onProgress(envelope.payload as unknown as UpdateProgress);
       } else if (envelope.event === "usage:updated") {
@@ -1039,24 +1043,24 @@ export function App() {
         });
       } else if (envelope.event === "terminal:frame") {
         const frame = envelope.payload as unknown as TerminalFrame;
-        if (frame.metrics) metrics.coreFrameBuilds.push(frame.metrics.frameBuildMs);
-        setRuntimes((current) => {
-          const runtime = Object.values(current).find(
-            (candidate) => (candidate.terminalSessionId ?? candidate.sessionId) === frame.sessionId,
-          );
-          if (!runtime) return current;
-          return {
-            ...current,
-            [runtime.nodeId]: {
-              ...runtime,
-              frame,
-              frameReceivedAt: performance.now(),
-              status: runtime.structured ? runtime.status : terminalFrameRuntimeStatus(runtime),
-            },
-          };
-        });
+        if (frame.metrics) recordCoreFrameBuild(frame.metrics.frameBuildMs);
+        const runtime = Object.values(currentRuntimes()).find(
+          (candidate) => (candidate.terminalSessionId ?? candidate.sessionId) === frame.sessionId,
+        );
+        if (!runtime) return;
+        // Frames go straight to the pane's screen store. Only a real status change
+        // touches the runtime map, so terminal output never re-renders the shell.
+        publishTerminalFrame(runtime.nodeId, frame);
+        const status = terminalFrameRuntimeStatus(runtime);
+        if (status !== runtime.status) {
+          setRuntimes((current) => {
+            const live = current[runtime.nodeId];
+            if (!live || live.status === status) return current;
+            return { ...current, [runtime.nodeId]: { ...live, status } };
+          });
+        }
       } else if (envelope.event === "agent:protocol-update") {
-        metrics.protocolUpdates++;
+        recordProtocolUpdate();
         const sessionId = stringValue(envelope.payload, "sessionId");
         const runtimeInstanceId = stringValue(envelope.payload, "runtimeInstanceId");
         const seq = numberValue(envelope.payload, "seq");
@@ -1092,19 +1096,19 @@ export function App() {
         if (sessionId && historyTranscriptRef.current?.sessionId === sessionId) {
           window.clearTimeout(verificationOutputTimerRef.current);
           verificationOutputTimerRef.current = window.setTimeout(() => {
-            void callCore<SessionTranscriptPage>("session_transcript_page", { sessionId, visible: true, limit: 500 }).then((transcript) => {
+            void callCore("session_transcript_page", { sessionId, visible: true, limit: 500 }).then((transcript) => {
               setHistoryTranscript((current) => current?.sessionId === sessionId
                 ? {
                     ...current,
                     text: transcript.text,
                     chunkCount: transcript.chunkCount,
                     totalChunkCount: transcript.totalChunkCount,
-                    beforeSeq: transcript.startSeq,
+                    beforeSeq: transcript.startSeq ?? undefined,
                     hasMore: transcript.hasMore,
                   }
                 : current);
             }).catch(() => undefined);
-          }, 60);
+          }, 250);
         }
       } else if (envelope.event === "ops:scheduler-lease") {
         const projectId = stringValue(envelope.payload, "projectId");
@@ -1150,10 +1154,9 @@ export function App() {
               [attachedRuntime.nodeId]: {
                 ...current[attachedRuntime.nodeId],
                 terminalSessionId: undefined,
-                frame: undefined,
-                frameReceivedAt: undefined,
               },
             }));
+            clearTerminalFrames(attachedRuntime.nodeId);
           }
         } else {
           const endedAt = new Date().toISOString();
@@ -1205,11 +1208,8 @@ export function App() {
           });
         }
       }
-      if (metrics.events === 1 || metrics.events % 30 === 0) {
-        setMetricVersion((value) => value + 1);
-      }
     },
-    [applyStructuredParse, setError, updater],
+    [applyStructuredParse, recordCoreFrameBuild, recordMetricEvent, recordProtocolUpdate, setError, updater],
   );
 
   useEffect(() => {
@@ -1225,9 +1225,9 @@ export function App() {
         setConnection(connected);
         const [status, existingProjects, detectedAdapters, existingSessions, existingActivity, savedSettings, legacyWindowsPreferences] = await Promise.all([
           callCore<CoreStatus>("core_status", {}),
-          callCore<Project[]>("project_list", {}),
+          callCore("project_list", {}),
           callCore<Adapter[]>("adapter_detect", {}),
-          callCore<Session[]>("session_list", { limit: 100 }),
+          listSessions(100),
           callCore<ActivityEvent[]>("activity_list", { limit: 100 }),
           callCore<JsonObject>("settings_export", {}),
           legacyWindowsUiPreferences(),
@@ -1268,6 +1268,8 @@ export function App() {
         agentProfilesRef.current = savedProfiles;
         setAgentAutonomyPolicy(savedAgentAutonomyPolicy);
         agentAutonomyPolicyRef.current = savedAgentAutonomyPolicy;
+        autonomyReviewPendingRef.current = agentAutonomyNeedsReview(savedAgentAutonomyPolicy, effectiveSettings);
+        setAutonomyReviewPending(autonomyReviewPendingRef.current);
         const safeStartup = Boolean(status.startupRecovery?.safeMode);
         setSafeStartupActive(safeStartup);
         setRecoveryNoticeOpen(status.startupRecovery?.previousUncleanShutdown === true);
@@ -1344,11 +1346,11 @@ export function App() {
       if (projectRef.current && projectRef.current.id !== nextProject.id) {
         await flushPendingSavesRef.current();
       }
-      let projectCanvases = await callCore<Canvas[]>("canvas_list_project", {
+      let projectCanvases = await callCore("canvas_list_project", {
         projectId: nextProject.id,
       });
       if (!projectCanvases.length) {
-        const created = await callCore<Canvas>("canvas_create_project", {
+        const created = await callCore("canvas_create_project", {
           projectId: nextProject.id,
           name: "Canvas 1",
         });
@@ -1358,7 +1360,7 @@ export function App() {
         ?? projectCanvases.find((candidate) => candidate.id === preferencesRef.current.lastCanvasByProject[nextProject.id])
         ?? projectCanvases[0];
       if (!targetCanvasSummary) throw new Error("The project has no canvas to open.");
-      const targetCanvas = await callCore<Canvas>("canvas_get", { canvasId: targetCanvasSummary.id });
+      const targetCanvas = await callCore("canvas_get", { canvasId: targetCanvasSummary.id });
       setProject(nextProject);
       setCanvases(projectCanvases);
       await activateCanvas(targetCanvas, true);
@@ -1386,7 +1388,7 @@ export function App() {
   const activateCanvas = async (canvasSummary: Canvas, authoritative = false) => {
     const nextCanvas = authoritative
       ? canvasSummary
-      : await callCore<Canvas>("canvas_get", { canvasId: canvasSummary.id });
+      : await callCore("canvas_get", { canvasId: canvasSummary.id });
     if (canvasRef.current && canvasRef.current.id !== canvasSummary.id) {
       await flushPendingSavesRef.current();
     }
@@ -1399,7 +1401,7 @@ export function App() {
     const opsNode = nextCanvas.nodes.find((node) => node.kind === "ops_state");
     const [canonicalOps, schedulerConfig] = await Promise.all([
       callCore<ProjectOpsStateRecord | null>("ops_project_state_get", { projectId: nextCanvas.projectId }),
-      callCore<OpsSchedulerConfig | null>("ops_scheduler_status", { projectId: nextCanvas.projectId }),
+      callCore("ops_scheduler_status", { projectId: nextCanvas.projectId }),
     ]);
     const storedOps = parseOpsState(canonicalOps ? canonicalOps.state as unknown as JsonObject : opsNode?.data);
     const documents = projectDocumentsRef.current;
@@ -1414,13 +1416,13 @@ export function App() {
       opsAgentAliases(projectAgentNodes),
     );
     const [savedLayout, sessions] = await Promise.all([
-      callCore<{ mode?: LayoutMode; root?: unknown } | null>("canvas_layout_get", {
+      callCore("canvas_layout_get", {
         canvasId: nextCanvas.id,
       }).catch((cause) => {
         degraded.push(`layout: ${message(cause)}`);
         return null;
       }),
-      callCore<Session[]>("session_list", { limit: 100 }).catch((cause) => {
+      listSessions(100).catch((cause) => {
         degraded.push(`recent sessions: ${message(cause)}`);
         return [];
       }),
@@ -1450,7 +1452,7 @@ export function App() {
       await persistOpsQueued(nextOps, nextCanvas, activeProject, hydrated, visibleNodes, opsNode);
     }
     const activeSchedulerConfig = schedulerConfig?.enabled && schedulerConfig.canvasId !== nextCanvas.id
-      ? await callCore<OpsSchedulerConfig>("ops_scheduler_configure", {
+      ? await callCore("ops_scheduler_configure", {
           projectId: nextCanvas.projectId,
           canvasId: nextCanvas.id,
           enabled: true,
@@ -1488,6 +1490,11 @@ export function App() {
     setSessions(sessions);
     setNodes(visibleNodes);
     setRuntimes(hydrated);
+    // Restored screens are published only once their runtimes are live, so the
+    // screen store never holds a pane the runtime map does not know about.
+    for (const [nodeId, frame] of hydratedTerminalFrames.get(hydrated) ?? []) {
+      publishTerminalFrame(nodeId, frame);
+    }
     layoutViewportRef.current = nextViewport;
     const initialFocus = leaves(root)[0] ?? null;
     setLayout(root);
@@ -1515,14 +1522,14 @@ export function App() {
   const refreshProjectData = async (nextProject = project) => {
     const [nextActivity, nextSessions] = await Promise.all([
       callCore<ActivityEvent[]>("activity_list", { limit: 100 }),
-      callCore<Session[]>("session_list", { limit: 100 }),
+      listSessions(100),
     ]);
     setActivity(nextActivity);
     setSessions(nextSessions);
     if (!nextProject) return;
     const [nextGit, nextDiff] = await Promise.all([
-      callCore<GitStatus>("git_status", { path: nextProject.path, includeWorktrees: false }),
-      callCore<GitDiff>("git_diff", { path: nextProject.path }),
+      callCore("git_status", { path: nextProject.path, includeWorktrees: false }),
+      callCore("git_diff", { path: nextProject.path }),
     ]);
     setGit(nextGit);
     setGitDiff(nextDiff);
@@ -1531,8 +1538,8 @@ export function App() {
   const refreshProjectWorktrees = async (nextProject = projectRef.current) => {
     if (!nextProject) return;
     const [nextGit, nextDiff] = await Promise.all([
-      callCore<GitStatus>("git_status", { path: nextProject.path, includeWorktrees: true }),
-      callCore<GitDiff>("git_diff", { path: nextProject.path }),
+      callCore("git_status", { path: nextProject.path, includeWorktrees: true }),
+      callCore("git_diff", { path: nextProject.path }),
     ]);
     if (projectRef.current?.id !== nextProject.id) return;
     setGit(nextGit);
@@ -1584,6 +1591,7 @@ export function App() {
     const sessionStatuses = referencedSessionIds.length
       ? await callCore<Record<string, { status: string; exitCode?: number; startedAt?: string; endedAt?: string }>>("session_statuses", { sessionIds: referencedSessionIds })
       : {};
+    const restoredFrames = new Map<string, TerminalFrame>();
     const pairs = await Promise.all(
       visibleNodes
         .filter((node) => node.kind === "shell_terminal" || node.kind === "agent_terminal")
@@ -1623,20 +1631,21 @@ export function App() {
           let historyHasMore = false;
           const persistedTranscript = nodeTranscript(node.data);
           if (historySessionId) {
-            const loaded = await callCore<SessionTranscriptPage>("session_transcript_page", {
+            const loaded = await callCore("session_transcript_page", {
               sessionId: historySessionId,
               visible: !structured,
               limit: 500,
             }).catch(() => undefined);
             transcript = loaded?.text || persistedTranscript;
-            historyBeforeSeq = loaded?.startSeq;
-            historyEndSeq = loaded?.endSeq;
+            historyBeforeSeq = loaded?.startSeq ?? undefined;
+            historyEndSeq = loaded?.endSeq ?? undefined;
             historyHasMore = loaded?.hasMore ?? false;
             if (!structured) {
-              frame = await callCore<TerminalFrame>("terminal_viewport", {
+              frame = await callCore("terminal_viewport", {
                 sessionId: historySessionId,
                 displayOffset: 0,
               }).catch(() => undefined);
+              if (frame) restoredFrames.set(node.id, frame);
             } else if (transcript) {
               structuredLines = transcript.split(/\r?\n/).filter(Boolean);
               const parsed = await callCore<AgentParseResult>("agent_protocol_parse", {
@@ -1665,8 +1674,8 @@ export function App() {
               protocol,
               capabilities: agentRuntimeCapabilities(node.data.runtimeCapabilities),
               runtimeInstanceId: stringValue(node.data, "runtimeInstanceId") ?? sessionId,
-              startedAt: authoritativeSession?.startedAt ?? session?.startedAt,
-              endedAt: authoritativeSession?.endedAt ?? session?.endedAt,
+              startedAt: authoritativeSession?.startedAt ?? session?.startedAt ?? undefined,
+              endedAt: authoritativeSession?.endedAt ?? session?.endedAt ?? undefined,
               protocolSequence: historyEndSeq ?? structuredLines.length,
               status: hydratedRuntimeStatus(
                 structured,
@@ -1676,7 +1685,6 @@ export function App() {
               ),
               intent,
               promptDeliveries,
-              frame,
               transcript,
               structuredLines,
               messages,
@@ -1686,7 +1694,9 @@ export function App() {
           ];
         }),
     );
-    return Object.fromEntries(pairs);
+    const hydrated: Record<string, PaneRuntime> = Object.fromEntries(pairs);
+    hydratedTerminalFrames.set(hydrated, restoredFrames);
+    return hydrated;
   };
 
   const pickProject = async () => {
@@ -1701,7 +1711,7 @@ export function App() {
     setError("");
     try {
       navigationVersionRef.current++;
-      const relinked = await callCore<Project>("project_relink", {
+      const relinked = await callCore("project_relink", {
         projectId: missingProject.id,
         path: selected,
       });
@@ -1722,7 +1732,7 @@ export function App() {
     setError("");
     try {
       navigationVersionRef.current++;
-      const opened = await callCore<Project>("project_open", { path });
+      const opened = await callCore("project_open", { path });
       setProjects((current) => [
         opened,
         ...current.filter((candidate) => candidate.id !== opened.id),
@@ -1934,9 +1944,9 @@ export function App() {
     setNodes((current) => [...current, optimisticNode]);
     applyLayout(optimisticLayout.root, nodeId, optimisticLayout.mode);
     try {
-      const saved = await callCore<CanvasNode>("canvas_upsert_node", {
+      const saved = await callCore("canvas_upsert_node", {
         canvasId: canvas.id,
-        node: optimisticNode as unknown as JsonObject,
+        node: optimisticNode,
       });
       setNodes((current) => current.map((candidate) => candidate.id === nodeId ? saved : candidate));
     } catch (cause) {
@@ -1952,7 +1962,7 @@ export function App() {
     setBusy(true);
     setError("");
     try {
-      const created = await callCore<Canvas>("canvas_create_project", {
+      const created = await callCore("canvas_create_project", {
         projectId: project.id,
         name: nextCanvasName(canvases),
       });
@@ -1967,7 +1977,7 @@ export function App() {
   };
 
   const persistProject = async (nextProject: Project) => {
-    const updated = await callCore<Project>("project_update", { project: nextProject });
+    const updated = await callCore("project_update", { project: nextProject });
     setProjects((current) => current.map((item) => item.id === updated.id ? updated : item));
     setProject((current) => current?.id === updated.id ? updated : current);
   };
@@ -2008,7 +2018,7 @@ export function App() {
     setBusy(true);
     setError("");
     try {
-      const renamed = await callCore<Canvas>("canvas_rename", { canvasId: canvas.id, name });
+      const renamed = await callCore("canvas_rename", { canvasId: canvas.id, name });
       setCanvases((current) => current.map((item) => item.id === renamed.id ? renamed : item));
       setCanvas(renamed);
       setCanvasMenuId(undefined);
@@ -2253,8 +2263,8 @@ export function App() {
         protocol: session.protocol ?? adapter?.streaming?.preferred?.protocol,
         capabilities: session.capabilities,
         runtimeInstanceId: session.runtimeInstanceId ?? session.id,
-        startedAt: session.startedAt,
-        endedAt: session.endedAt,
+        startedAt: session.startedAt ?? undefined,
+        endedAt: session.endedAt ?? undefined,
         protocolSequence: 0,
         status: initialPrompt.trim() ? "running" : "ready",
         intent: session.intent ?? intent,
@@ -2299,7 +2309,7 @@ export function App() {
       void (async () => {
         for (let attempt = 0; attempt < 20; attempt++) {
           if (attempt) await new Promise<void>((resolve) => window.setTimeout(resolve, 50));
-          const recovered = await callCore<SessionTranscriptPage>("session_transcript_page", {
+          const recovered = await callCore("session_transcript_page", {
             sessionId: runtime.sessionId,
             limit: 500,
           }).catch(() => undefined);
@@ -2310,7 +2320,7 @@ export function App() {
             transcript: recovered!.text,
             structuredLines: lines,
             protocolSequence: recovered?.endSeq ?? lines.length,
-            historyBeforeSeq: recovered?.startSeq,
+            historyBeforeSeq: recovered?.startSeq ?? undefined,
             historyHasMore: recovered?.hasMore ?? false,
           };
           setRuntimes((current) => current[nodeId]?.sessionId === runtime.sessionId ? ({
@@ -2320,7 +2330,7 @@ export function App() {
               transcript: recovered!.text,
               structuredLines: lines,
               protocolSequence: recovered?.endSeq ?? lines.length,
-              historyBeforeSeq: recovered?.startSeq,
+              historyBeforeSeq: recovered?.startSeq ?? undefined,
               historyHasMore: recovered?.hasMore ?? false,
             },
           }) : current);
@@ -2596,7 +2606,7 @@ export function App() {
         return next;
       });
       if (runtime?.sessionId) {
-        const nextSessions = await callCore<Session[]>("session_list", { limit: 100 }).catch(() => undefined);
+        const nextSessions = await listSessions(100).catch(() => undefined);
         if (nextSessions) setSessions(nextSessions);
       }
       applyLayout(nextRoot, nextFocus);
@@ -2610,7 +2620,7 @@ export function App() {
   const terminalWrite = (runtime: PaneRuntime, data: string | Uint8Array) => {
     const sessionId = runtime.terminalSessionId ?? (!runtime.structured ? runtime.sessionId : undefined);
     if (!sessionId) return;
-    inputSentAtRef.current[sessionId] = performance.now();
+    recordInputSent(sessionId);
     const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
     const previous = writeQueuesRef.current[sessionId] ?? Promise.resolve();
     const pending = previous.catch(() => undefined).then(() => callCore<void>("pty_write", {
@@ -2635,18 +2645,11 @@ export function App() {
     const sessionId = runtime.terminalSessionId ?? (!runtime.structured ? runtime.sessionId : undefined);
     if (!sessionId) return;
     try {
-      const frame = await callCore<TerminalFrame>("terminal_viewport", {
+      const frame = await callCore("terminal_viewport", {
         sessionId,
         displayOffset,
       });
-      setRuntimes((current) => ({
-        ...current,
-        [runtime.nodeId]: {
-          ...current[runtime.nodeId],
-          frame,
-          frameReceivedAt: performance.now(),
-        },
-      }));
+      if (currentRuntimes()[runtime.nodeId]) publishTerminalFrame(runtime.nodeId, frame);
     } catch (cause) {
       setError(message(cause));
     }
@@ -2663,23 +2666,21 @@ export function App() {
           [runtime.nodeId]: {
             ...current[runtime.nodeId],
             terminalSessionId: undefined,
-            frame: undefined,
-            frameReceivedAt: undefined,
           },
         }));
+        clearTerminalFrames(runtime.nodeId);
         await callCore("pty_kill", { sessionId: runtime.terminalSessionId }).catch(() => undefined);
         return;
       }
       const attached = await callCore<Session>("agent_structured_terminal_attach", {
         sessionId: runtime.sessionId,
       });
+      clearTerminalFrames(runtime.nodeId);
       setRuntimes((current) => ({
         ...current,
         [runtime.nodeId]: {
           ...current[runtime.nodeId],
           terminalSessionId: attached.id,
-          frame: undefined,
-          frameReceivedAt: undefined,
         },
       }));
       setChatViews((current) => {
@@ -2935,7 +2936,7 @@ export function App() {
     const sessionId = runtime.sessionId || runtime.historySessionId;
     if (!sessionId) return;
     try {
-      const transcript = await callCore<SessionTranscriptPage>("session_transcript_page", { sessionId, limit: 500 });
+      const transcript = await callCore("session_transcript_page", { sessionId, limit: 500 });
       const text = `Recovered transcript\n\n${transcript.text}`;
       setRuntimes((current) => ({
         ...current,
@@ -2959,7 +2960,7 @@ export function App() {
       [runtime.nodeId]: { ...current[runtime.nodeId], historyLoading: true },
     }));
     try {
-      const page = await callCore<SessionTranscriptPage>("session_transcript_page", {
+      const page = await callCore("session_transcript_page", {
         sessionId: runtime.historySessionId,
         beforeSeq: runtime.historyBeforeSeq,
         limit: 500,
@@ -2986,7 +2987,7 @@ export function App() {
           transcript,
           structuredLines: lines,
           messages,
-          historyBeforeSeq: page.startSeq,
+          historyBeforeSeq: page.startSeq ?? undefined,
           historyHasMore: page.hasMore,
           historyLoading: false,
         },
@@ -3004,7 +3005,7 @@ export function App() {
     const sessionId = runtime.sessionId || runtime.historySessionId;
     if (!sessionId) return;
     try {
-      const transcript = await callCore<SessionTranscriptPage>("session_transcript_page", { sessionId, limit: 50 });
+      const transcript = await callCore("session_transcript_page", { sessionId, limit: 50 });
       const summary = transcript.text.trim().split(/\r?\n/).filter(Boolean).slice(-3).join("\n") || "No transcript output yet.";
       setRuntimes((current) => ({
         ...current,
@@ -3097,7 +3098,7 @@ export function App() {
         : await callCore<Session>("pty_spawn", {
             req: { nodeId: runtime.nodeId, nodeTitle: node.title, adapterId: runtime.adapterId, args: [], cwd, rows: 24, cols: 100 },
           });
-      const updated = await callCore<CanvasNode>("canvas_upsert_node", {
+      const updated = await callCore("canvas_upsert_node", {
         canvasId: canvas.id,
         node: {
           ...node,
@@ -3124,8 +3125,8 @@ export function App() {
           ...current[runtime.nodeId],
           sessionId: spawned!.id,
           historySessionId: spawned!.id,
-          startedAt: spawned!.startedAt,
-          endedAt: spawned!.endedAt,
+          startedAt: spawned!.startedAt ?? undefined,
+          endedAt: spawned!.endedAt ?? undefined,
           protocol: spawned!.protocol ?? runtime.protocol,
           capabilities: spawned!.capabilities,
           runtimeInstanceId: spawned!.runtimeInstanceId ?? spawned!.id,
@@ -3173,7 +3174,7 @@ export function App() {
   const savePaneData = async (node: CanvasNode, data: JsonObject) => {
     if (!canvas) return false;
     try {
-      const updated = await callCore<CanvasNode>("canvas_upsert_node", {
+      const updated = await callCore("canvas_upsert_node", {
         canvasId: canvas.id,
         node: { ...node, data, updatedAt: new Date().toISOString() },
       });
@@ -3291,6 +3292,9 @@ export function App() {
           if (!focusedPaneId) handled = false;
           else void closePane(focusedPaneId);
           break;
+        case "terminal.find":
+          if (!focusedPaneId || !sendPaneCommand(focusedPaneId, "terminal.find")) handled = false;
+          break;
         case "agent.focusComposer": {
           const runtime = focusedPaneId ? currentRuntimes()[focusedPaneId] : undefined;
           if (!focusedPaneId || !runtime?.structured) { handled = false; break; }
@@ -3316,13 +3320,6 @@ export function App() {
     window.addEventListener("keydown", handleShortcut, true);
     return () => window.removeEventListener("keydown", handleShortcut, true);
   });
-
-  const resetMetrics = () => {
-    metricsRef.current = freshMetrics();
-    inputSentAtRef.current = {};
-    sequenceRef.current = undefined;
-    setMetricVersion((value) => value + 1);
-  };
 
   const runSixSessionGate = async () => {
     if (!canvas || !project) return;
@@ -3357,7 +3354,7 @@ export function App() {
       for (const runtime of Object.values(createdRuntimes)) {
         terminalWrite(runtime, stressCommand(coreStatus?.platform ?? "windows"));
       }
-      setMetricVersion((value) => value + 1);
+      refreshMetrics();
     } catch (cause) {
       setError(`Six-session gate stopped after ${createdNodes.length} sessions: ${message(cause)}`);
       if (createdNodes.length) {
@@ -3369,50 +3366,6 @@ export function App() {
       setBusy(false);
     }
   };
-
-  const recordPaint = useCallback((runtime: PaneRuntime, milliseconds: number) => {
-    const metrics = metricsRef.current;
-    const now = performance.now();
-    let measuredRoundTrip = false;
-    metrics.framePaints.push(milliseconds);
-    const inputSentAt = inputSentAtRef.current[runtime.sessionId];
-    if (inputSentAt !== undefined) {
-      metrics.inputPaints.push(now - inputSentAt);
-      delete inputSentAtRef.current[runtime.sessionId];
-      measuredRoundTrip = true;
-    }
-    if (
-      measuredRoundTrip ||
-      metrics.framePaints.length === 1 ||
-      metrics.framePaints.length % 30 === 0
-    ) {
-      setMetricVersion((value) => value + 1);
-    }
-  }, []);
-
-  const recordResizePaint = useCallback((milliseconds: number) => {
-    const samples = metricsRef.current.resizePaints;
-    samples.push(milliseconds);
-    if (samples.length === 1 || samples.length % 30 === 0) setMetricVersion((value) => value + 1);
-  }, []);
-
-  const metricSummary = useMemo(() => {
-    void metricVersion;
-    const metrics = metricsRef.current;
-    return {
-      events: metrics.events,
-      protocolUpdates: metrics.protocolUpdates,
-      gaps: metrics.sequenceGaps,
-      inputPaintP95: percentile(metrics.inputPaints, 0.95),
-      resizePaintP95: percentile(metrics.resizePaints, 0.95),
-      framePaintP95: percentile(metrics.framePaints, 0.95),
-      coreP95: percentile(metrics.coreFrameBuilds, 0.95),
-      inputSamples: metrics.inputPaints.length,
-      resizeSamples: metrics.resizePaints.length,
-      frameSamples: metrics.framePaints.length,
-      elapsed: (performance.now() - metrics.startedAt) / 1000,
-    };
-  }, [metricVersion]);
 
   const navigateProject = async (nextProject: Project, nextSurface: ShellSurface, targetNodeId?: string) => {
     if (!startupReady || activatingProjectIdRef.current) return;
@@ -3430,7 +3383,7 @@ export function App() {
     } else if (targetNodeId) {
       let targetCanvas = canvases.find((candidate) => candidate.nodes.some((node) => node.id === targetNodeId));
       if (!targetCanvas) {
-        const refreshed = await callCore<Canvas[]>("canvas_list_project", { projectId: nextProject.id });
+        const refreshed = await callCore("canvas_list_project", { projectId: nextProject.id });
         setCanvases(refreshed);
         targetCanvas = refreshed.find((candidate) => candidate.nodes.some((node) => node.id === targetNodeId));
       }
@@ -3498,7 +3451,7 @@ export function App() {
     }
     setSessionSearchBusy(true);
     try {
-      const results = await callCore<SessionSearchResult[]>("session_search", { query: query.trim() });
+      const results = await callCore("session_search", { query: query.trim() });
       if (sessionSearchVersionRef.current === version) setSessionSearchResults(results);
     } catch (cause) {
       if (sessionSearchVersionRef.current === version) setError(`Could not search sessions: ${message(cause)}`);
@@ -3518,7 +3471,7 @@ export function App() {
       return;
     }
     try {
-      const transcript = await callCore<SessionTranscriptPage>("session_transcript_page", {
+      const transcript = await callCore("session_transcript_page", {
         sessionId,
         visible: item.adapterId === "generic-shell",
         limit: 500,
@@ -3533,7 +3486,7 @@ export function App() {
         text: transcript.text,
         chunkCount: transcript.chunkCount,
         totalChunkCount: transcript.totalChunkCount,
-        beforeSeq: transcript.startSeq,
+        beforeSeq: transcript.startSeq ?? undefined,
         hasMore: transcript.hasMore,
         visible: item.adapterId === "generic-shell",
       });
@@ -3549,7 +3502,7 @@ export function App() {
       ? { ...value, loadingOlder: true }
       : value);
     try {
-      const page = await callCore<SessionTranscriptPage>("session_transcript_page", {
+      const page = await callCore("session_transcript_page", {
         sessionId: current.sessionId,
         beforeSeq: current.beforeSeq,
         visible: current.visible,
@@ -3561,7 +3514,7 @@ export function App() {
             text: `${page.text}${value.text}`,
             chunkCount: value.chunkCount + page.chunkCount,
             totalChunkCount: page.totalChunkCount,
-            beforeSeq: page.startSeq,
+            beforeSeq: page.startSeq ?? undefined,
             hasMore: page.hasMore,
             loadingOlder: false,
           }
@@ -3664,7 +3617,7 @@ export function App() {
 
   const clearSessionTranscripts = async () => {
     await callCore("session_clear_transcripts", {});
-    const nextSessions = await callCore<Session[]>("session_list", { limit: 100 });
+    const nextSessions = await listSessions(100);
     setSessions(nextSessions);
     setSessionSearchResults([]);
     setHistoryTranscript(undefined);
@@ -3888,6 +3841,8 @@ export function App() {
       setAgentProfiles(nextProfiles);
       agentProfilesRef.current = nextProfiles;
       setAgentAutonomyPolicy(nextAgentAutonomyPolicy);
+      autonomyReviewPendingRef.current = false;
+      setAutonomyReviewPending(false);
       setShortcuts(nextShortcuts);
       shortcutsRef.current = nextShortcuts;
       setAdapters(nextAdapters);
@@ -4134,7 +4089,7 @@ export function App() {
       throw new Error(`The task worktree was removed on ${task.taskLane.closedAt}. Create a new task or recover branch ${task.taskLane.branch} manually.`);
     }
     if (task.taskLane) {
-      const status = await callCore<GitStatus>("git_status", {
+      const status = await callCore("git_status", {
         path: project.path,
         includeWorktrees: true,
       });
@@ -4147,7 +4102,7 @@ export function App() {
       if (!canonicalCwd || !workspacePathsEqual(task.taskLane.cwd, canonicalCwd)) {
         throw new Error(`Task lane working directory does not match its registered project-relative path: ${task.taskLane.cwd}`);
       }
-      const cwdStatus = await callCore<GitStatus>("git_status", {
+      const cwdStatus = await callCore("git_status", {
         path: canonicalCwd,
         includeWorktrees: false,
       });
@@ -4156,7 +4111,7 @@ export function App() {
       }
       return { cwd: canonicalCwd, worktreePath: registered.path, sharedNonGit: false };
     }
-    const status = await callCore<GitStatus>("git_status", {
+    const status = await callCore("git_status", {
       path: project.path,
       includeWorktrees: false,
     });
@@ -4578,13 +4533,34 @@ export function App() {
     setReviewCard((current) => current?.id === card.id ? update(current) : current);
   };
 
+  const markAgentAutonomyReviewed = () => {
+    if (!autonomyReviewPendingRef.current) return;
+    autonomyReviewPendingRef.current = false;
+    setAutonomyReviewPending(false);
+    void callCore("settings_import", { settings: { agentAutonomyReviewed: true } })
+      .catch((cause) => setError(`Could not save the autonomy review: ${message(cause)}`));
+  };
+
   const updateAgentAutonomyPolicy = (patch: Partial<AgentAutonomyPolicy>) => {
+    // Choosing any action mode is the review the migrated profile was waiting for.
+    if (AGENT_AUTONOMY_MUTATING_ACTIONS.some((action) => action in patch) || patch.enabled === false) {
+      markAgentAutonomyReviewed();
+    }
     setAgentAutonomyPolicy((current) => {
       const next = normalizeAgentAutonomyPolicy({ ...current, ...patch });
       agentAutonomyPolicyRef.current = next;
       queueSettingsSave(preferencesRef.current, agentProfilesRef.current, shortcutsRef.current);
       return next;
     });
+  };
+
+  const resolveAgentAutonomyReview = (choice: "ask" | "keep") => {
+    if (choice === "ask") {
+      updateAgentAutonomyPolicy(Object.fromEntries(
+        AGENT_AUTONOMY_MUTATING_ACTIONS.map((action) => [action, "ask"]),
+      ) as Partial<AgentAutonomyPolicy>);
+    }
+    markAgentAutonomyReviewed();
   };
 
   const queueOpsTaskLaneCleanup = async (
@@ -5584,7 +5560,7 @@ export function App() {
           workspacePathsEqual(worktree.path, card.taskLane!.worktreePath));
         const pathExists = removed || registered
           ? true
-          : (await callCore<GitStatus>("git_status", {
+          : (await callCore("git_status", {
               path: card.taskLane.worktreePath,
               includeWorktrees: false,
             })).pathExists;
@@ -5660,7 +5636,7 @@ export function App() {
     if (!candidate?.taskLane?.cleanup) return;
     taskLaneCleanupIdsRef.current.add(candidate.id);
     void (async () => {
-      const status = await callCore<GitStatus>("git_status", { path: activeProject.path, includeWorktrees: true });
+      const status = await callCore("git_status", { path: activeProject.path, includeWorktrees: true });
       if (projectRef.current?.id !== activeProject.id) return;
       setGit(status);
       const latest = opsStateRef.current.cards.find((card) => card.id === candidate.id);
@@ -6149,8 +6125,8 @@ export function App() {
     void (currentCard.taskLane
       ? fetchOpsTaskReview(currentCard).then((result) => showTaskReviewEvidence(currentCard, result))
       : Promise.all([
-          callCore<GitStatus>("git_status", { path: project.path, includeWorktrees: false }),
-          callCore<GitDiff>("git_diff", { path: project.path }),
+          callCore("git_status", { path: project.path, includeWorktrees: false }),
+          callCore("git_diff", { path: project.path }),
         ]).then(([status, diff]) => {
           setReviewEvidence({
             scope: "shared",
@@ -6324,7 +6300,7 @@ export function App() {
     const activeProject = projectRef.current;
     const activeCanvas = canvasRef.current;
     if (!activeProject || !activeCanvas) return;
-    const config = await callCore<OpsSchedulerConfig>("ops_scheduler_configure", {
+    const config = await callCore("ops_scheduler_configure", {
       projectId: activeProject.id,
       canvasId: activeCanvas.id,
       enabled,
@@ -6399,7 +6375,7 @@ export function App() {
     let lease: OpsTaskLease | null = null;
     let started = false;
     try {
-      lease = await callCore<OpsTaskLease | null>("ops_scheduler_claim", {
+      lease = await callCore("ops_scheduler_claim", {
         projectId: activeProject.id,
         ownerId: schedulerOwnerIdRef.current,
       });
@@ -6428,7 +6404,7 @@ export function App() {
         lease = null;
         return;
       }
-      started = await startAgentForOpsTask(card, opsActionPrompt(card, "assign"), "worker", lease.id, lease.adapterId);
+      started = await startAgentForOpsTask(card, opsActionPrompt(card, "assign"), "worker", lease.id, lease.adapterId ?? undefined);
       if (!started) throw new Error("The scheduled task could not start with the configured adapter.");
       await callCore("ops_scheduler_heartbeat", {
         leaseId: lease.id,
@@ -6456,7 +6432,18 @@ export function App() {
     if (!autonomousPickup) return;
     schedulerLeaseHandlerRef.current?.();
   }, [autonomousPickup, opsState]);
+  // The heartbeat must restart only when the set of live leases changes. Depending on
+  // `runtimes` itself re-ran it, and sent a heartbeat per lease, on every protocol tick.
+  const activeLeaseKey = useMemo(() => nodes
+    .map((node) => {
+      const leaseId = stringValue(node.data, "schedulerLeaseId");
+      return leaseId && isActiveSessionStatus(runtimes[node.id]?.status ?? "") ? leaseId : "";
+    })
+    .filter(Boolean)
+    .sort()
+    .join("|"), [nodes, runtimes]);
   useEffect(() => {
+    if (!activeLeaseKey) return;
     const heartbeat = () => {
       for (const node of nodesRef.current) {
         const leaseId = stringValue(node.data, "schedulerLeaseId");
@@ -6471,7 +6458,7 @@ export function App() {
     heartbeat();
     const timer = window.setInterval(heartbeat, 30_000);
     return () => window.clearInterval(timer);
-  }, [nodes, runtimes]);
+  }, [activeLeaseKey]);
   useEffect(() => {
     for (const node of nodes) {
       const leaseId = stringValue(node.data, "schedulerLeaseId");
@@ -6646,7 +6633,7 @@ export function App() {
       adapterId: control.adapterId,
       files: control.files,
     });
-    const recordResult = async (success: boolean, resultMessage: string, targetNodeId?: string, childNodeId?: string) => {
+    const recordResult = async (success: boolean, resultMessage: string, targetNodeId?: string | null, childNodeId?: string) => {
       await callCore("agent_control_result", {
         requestId: control.id,
         sourceSessionId: sourceRuntime.sessionId,
@@ -7135,6 +7122,20 @@ export function App() {
               </div>
             </aside>
           )}
+          {!onboardingVisible && autonomyReviewPending && !(surface === "settings" && settingsPage === "agents") && (
+            <aside className="wj-startup-recovery" role="status" aria-label="Agent autonomy review">
+              <span className="wj-startup-recovery-icon"><RefreshCw /></span>
+              <div>
+                <strong>Review what agents may do on their own</strong>
+                <p>This profile was carried over from an earlier version and lets agents message peers, start child agents, hand off tasks, and request review without asking.</p>
+              </div>
+              <div className="wj-startup-recovery-actions">
+                <Button variant="ghost" size="xs" onClick={() => { setSettingsPage("agents"); showSurface("settings"); }}>Review settings</Button>
+                <Button variant="ghost" size="xs" onClick={() => resolveAgentAutonomyReview("keep")}>Keep allowing</Button>
+                <Button size="xs" onClick={() => resolveAgentAutonomyReview("ask")}>Ask every time</Button>
+              </div>
+            </aside>
+          )}
           {!onboardingVisible && errorToasts.map((toast) => (
             <Toast.Root
               className="wj-error-toast"
@@ -7539,7 +7540,7 @@ export function App() {
                     })}</div>}
                 </aside>}
               </div>
-              {(import.meta.env.DEV || smokeDiagnostics) && <footer className="wj-metrics-footer" aria-label="Terminal utilities" data-metrics-started-at={metricsRef.current.startedAt} data-protocol-updates={metricSummary.protocolUpdates} data-input-samples={metricSummary.inputSamples} data-resize-samples={metricSummary.resizeSamples} data-frame-samples={metricSummary.frameSamples} data-input-p95={metricSummary.inputPaintP95} data-resize-p95={metricSummary.resizePaintP95} data-frame-p95={metricSummary.framePaintP95}>
+              {(import.meta.env.DEV || smokeDiagnostics) && <footer className="wj-metrics-footer" aria-label="Terminal utilities" data-metrics-started-at={metricSummary.startedAt} data-protocol-updates={metricSummary.protocolUpdates} data-input-samples={metricSummary.inputSamples} data-resize-samples={metricSummary.resizeSamples} data-frame-samples={metricSummary.frameSamples} data-input-p95={metricSummary.inputPaintP95} data-resize-p95={metricSummary.resizePaintP95} data-frame-p95={metricSummary.framePaintP95}>
                 <details className="wj-diagnostics">
                   <summary>Diagnostics</summary>
                   <div>
@@ -7683,6 +7684,8 @@ export function App() {
               onAdapter={selectAgentAdapter}
               onAgentProfile={updateAgentProfile}
               onAgentAutonomyPolicy={updateAgentAutonomyPolicy}
+              autonomyReviewPending={autonomyReviewPending}
+              onAgentAutonomyReview={resolveAgentAutonomyReview}
               onRefreshAgentControlAudit={() => void refreshAgentControlAudit()}
               onRescan={() => void rescanAdapters()}
               onVerify={() => void verifyAdapter()}
@@ -7843,128 +7846,6 @@ export function App() {
   );
 }
 
-type ProjectDocumentDiffLine = {
-  kind: "added" | "removed" | "context" | "hunk";
-  content: string;
-  oldLine?: number;
-  newLine?: number;
-};
-
-type ProjectDocumentDiffFile = {
-  name: string;
-  additions: number;
-  deletions: number;
-  lines: ProjectDocumentDiffLine[];
-};
-
-export function parseProjectDocumentDiff(diff: string): ProjectDocumentDiffFile[] {
-  const files: ProjectDocumentDiffFile[] = [];
-  let current: ProjectDocumentDiffFile | undefined;
-  let oldLine = 0;
-  let newLine = 0;
-  const finish = () => {
-    if (current) files.push(current);
-  };
-  for (const line of diff.replaceAll("\r\n", "\n").split("\n")) {
-    if (line.startsWith("--- a/")) {
-      finish();
-      current = { name: line.slice(6), additions: 0, deletions: 0, lines: [] };
-      oldLine = 0;
-      newLine = 0;
-      continue;
-    }
-    if (!current || line.startsWith("+++ b/")) continue;
-    if (line.startsWith("@@")) {
-      const range = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/);
-      oldLine = Number(range?.[1] ?? 1) - 1;
-      newLine = Number(range?.[2] ?? 1) - 1;
-      if (line !== "@@ full file @@") current.lines.push({ kind: "hunk", content: line });
-      continue;
-    }
-    if (line.startsWith("+")) {
-      newLine += 1;
-      current.additions += 1;
-      current.lines.push({ kind: "added", content: line.slice(1), newLine });
-    } else if (line.startsWith("-")) {
-      oldLine += 1;
-      current.deletions += 1;
-      current.lines.push({ kind: "removed", content: line.slice(1), oldLine });
-    } else if (line.startsWith(" ")) {
-      oldLine += 1;
-      newLine += 1;
-      current.lines.push({ kind: "context", content: line.slice(1), oldLine, newLine });
-    }
-  }
-  finish();
-  return files;
-}
-
-function ProjectDocumentReviewDialog({ pending, onApprove }: { pending: PendingDocumentWrite; onApprove: () => void }) {
-  const files = useMemo(() => parseProjectDocumentDiff(pending.preview.diff), [pending.preview.diff]);
-  const [selectedName, setSelectedName] = useState(files[0]?.name ?? "");
-  const [view, setView] = useState<"changes" | "preview">("changes");
-  const selected = files.find((file) => file.name === selectedName) ?? files[0];
-  const selectedWrite = pending.writes.find((write) => projectDocumentName(write.kind) === selected?.name);
-  const additions = files.reduce((total, file) => total + file.additions, 0);
-  const deletions = files.reduce((total, file) => total + file.deletions, 0);
-  const fileCount = files.length || pending.writes.length;
-
-  return <AlertDialogContent className="wj-dialog wj-document-review">
-    <AlertDialogHeader className="wj-document-review-header">
-      <AlertDialogTitle>{pending.title}</AlertDialogTitle>
-      <AlertDialogDescription>Inspect the proposed project documents. Nothing is written until you accept these changes.</AlertDialogDescription>
-    </AlertDialogHeader>
-    <div className="wj-document-review-summary">
-      <span>{fileCount} {fileCount === 1 ? "file" : "files"}</span>
-      <span className="wj-diff-additions">+{additions}</span>
-      <span className="wj-diff-deletions">-{deletions}</span>
-      <code title={pending.projectPath}>{pending.projectPath}</code>
-    </div>
-    <div className="wj-document-review-body">
-      <nav className="wj-document-review-files" aria-label="Changed files">
-        {files.map((file) => {
-          const write = pending.writes.find((candidate) => projectDocumentName(candidate.kind) === file.name);
-          return <button
-            key={file.name}
-            type="button"
-            data-active={file === selected || undefined}
-            aria-pressed={file === selected}
-            onClick={() => setSelectedName(file.name)}
-          >
-            <FileCode2 />
-            <span><strong>{file.name}</strong><small>{write?.expectedRevision === "missing" ? "New file" : "Modified"}</small></span>
-            <span className="wj-document-file-stats"><b>+{file.additions}</b>{file.deletions > 0 && <i>-{file.deletions}</i>}</span>
-          </button>;
-        })}
-      </nav>
-      <section className="wj-document-review-content" aria-label={selected ? `Review ${selected.name}` : "Document changes"}>
-        <header className="wj-document-review-toolbar">
-          <div><strong>{selected?.name ?? "Changes"}</strong><span>{selectedWrite?.expectedRevision === "missing" ? "New project document" : "Existing document"}</span></div>
-          <div className="wj-document-view-toggle" role="group" aria-label="Review view">
-            <button type="button" aria-pressed={view === "changes"} onClick={() => setView("changes")}>Changes</button>
-            <button type="button" aria-pressed={view === "preview"} disabled={!selectedWrite} onClick={() => setView("preview")}>Rendered</button>
-          </div>
-        </header>
-        {view === "changes" ? <div className="wj-document-diff" tabIndex={0}>
-          {selected?.lines.map((line, index) => <div className="wj-document-diff-line" data-kind={line.kind} key={index}>
-            <span aria-hidden="true">{line.oldLine}</span>
-            <span aria-hidden="true">{line.newLine}</span>
-            <code><b aria-hidden="true">{line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " "}</b>{line.content || " "}</code>
-          </div>)}
-          {!selected?.lines.length && <div className="wj-document-diff-empty">No textual changes.</div>}
-        </div> : <div className="wj-document-rendered agent-prose" tabIndex={0}>
-          <Markdown>{selectedWrite?.content ?? ""}</Markdown>
-        </div>}
-      </section>
-    </div>
-    <AlertDialogFooter className="wj-document-review-footer">
-      <span>Writes only the reviewed project-root documents.</span>
-      <AlertDialogCancel>Cancel</AlertDialogCancel>
-      <AlertDialogAction onClick={onApprove}>Accept &amp; write {fileCount === 1 ? "file" : `${fileCount} files`}</AlertDialogAction>
-    </AlertDialogFooter>
-  </AlertDialogContent>;
-}
-
 export function resolveDesktopOnboardingVersion(
   settings: JsonObject,
   footprint: {
@@ -8068,8 +7949,8 @@ async function createShell(
         historySessionId: session.id,
         adapterId: "generic-shell",
         structured: false,
-        startedAt: session.startedAt,
-        endedAt: session.endedAt,
+        startedAt: session.startedAt ?? undefined,
+        endedAt: session.endedAt ?? undefined,
         status: "running",
         transcript: "",
         structuredLines: [],
@@ -8147,9 +8028,9 @@ async function persistNode(
     createdAt: timestamp,
     updatedAt: timestamp,
   };
-  return callCore<CanvasNode>("canvas_upsert_node", {
+  return callCore("canvas_upsert_node", {
     canvasId: canvas.id,
-    node: node as unknown as JsonObject,
+    node,
   });
 }
 
@@ -8235,193 +8116,6 @@ export function nextCanvasName(canvases: Array<Pick<Canvas, "name">>): string {
   let index = 1;
   while (names.has(`Canvas ${index}`)) index++;
   return `Canvas ${index}`;
-}
-
-export function defaultAgentProfiles(): AgentProfile[] {
-  return [
-    { adapterId: "codex-cli", provider: "openai", model: "gpt-5.4-mini", thinking: "low", approvalPolicy: "on-request" },
-    { adapterId: "claude-code", provider: "anthropic", model: "haiku", thinking: "low", approvalPolicy: "manual" },
-    { adapterId: "opencode", provider: "openai", model: "openai/gpt-5.6-luna", thinking: "minimal", approvalPolicy: "ask" },
-    { adapterId: "pi-coding-agent", provider: "openai-codex", model: "gpt-5.4-mini", thinking: "minimal", approvalPolicy: "" },
-  ];
-}
-
-function agentProfilesFromSettings(settings: JsonObject): AgentProfile[] {
-  const saved = Array.isArray(settings.agentProfiles) ? settings.agentProfiles : [];
-  const byId = new Map(saved.flatMap((value) => {
-    if (!value || typeof value !== "object") return [];
-    const profile = value as Record<string, unknown>;
-    return typeof profile.adapterId === "string" ? [[profile.adapterId, profile] as const] : [];
-  }));
-  return defaultAgentProfiles().map((fallback) => {
-    const savedProfile = byId.get(fallback.adapterId);
-    if (!savedProfile) return fallback;
-    return validAgentProfilePatch(fallback, {
-      provider: typeof savedProfile.provider === "string" ? savedProfile.provider : fallback.provider,
-      model: typeof savedProfile.model === "string" ? savedProfile.model : fallback.model,
-      thinking: typeof savedProfile.thinking === "string" ? savedProfile.thinking as AgentProfile["thinking"] : fallback.thinking,
-      approvalPolicy: typeof savedProfile.approvalPolicy === "string" ? savedProfile.approvalPolicy : fallback.approvalPolicy,
-    });
-  });
-}
-
-function validAgentProfilePatch(profile: AgentProfile, patch: Partial<AgentProfile>): AgentProfile {
-  const thinking = patch.thinking && agentEffortOptions(profile.adapterId).includes(patch.thinking)
-    ? patch.thinking
-    : profile.thinking;
-  return {
-    ...profile,
-    provider: patch.provider && safeAgentToken(patch.provider, 64) ? patch.provider.trim() : profile.provider,
-    model: patch.model && safeAgentToken(patch.model, 128) ? patch.model.trim() : profile.model,
-    thinking,
-    approvalPolicy: patch.approvalPolicy === "" || (patch.approvalPolicy && safeAgentToken(patch.approvalPolicy, 32))
-      ? patch.approvalPolicy.trim()
-      : profile.approvalPolicy,
-  };
-}
-
-export function agentLaunchArgs(profile?: AgentProfile): string[] {
-  if (!profile) return [];
-  switch (profile.adapterId) {
-    case "codex-cli":
-      return ["-c", `model="${profile.model}"`, "-c", `model_reasoning_effort="${profile.thinking}"`, "-c", `approval_policy="${profile.approvalPolicy}"`];
-    case "claude-code": {
-      const args = ["--model", profile.model];
-      if (["low", "medium", "high", "xhigh", "max"].includes(profile.thinking)) args.push("--effort", profile.thinking);
-      if (profile.approvalPolicy) args.push("--permission-mode", profile.approvalPolicy);
-      return args;
-    }
-    case "opencode":
-      return [];
-    case "pi-coding-agent":
-      return ["--provider", profile.provider, "--model", profile.model, "--thinking", profile.thinking];
-    default:
-      return [];
-  }
-}
-
-export function agentProjectAccessConfig(profile: AgentProfile | undefined, agentAccess: AgentAccessMode, intent: AgentSessionIntent = "code"): { approvalPolicy?: string; sandbox?: string } {
-  if (!profile) return {};
-  if (intent === "ask") {
-    if (profile.adapterId === "codex-cli") return { approvalPolicy: "never", sandbox: "read-only" };
-    if (profile.adapterId === "claude-code") return { approvalPolicy: "plan" };
-    return {};
-  }
-  const approvalPolicy = agentAccess === "full"
-    ? profile.adapterId === "codex-cli" ? "never"
-      : profile.adapterId === "claude-code" ? "bypassPermissions"
-        : profile.adapterId === "opencode" ? "allow"
-          : profile.approvalPolicy
-    : profile.approvalPolicy;
-  return {
-    ...(approvalPolicy ? { approvalPolicy } : {}),
-    ...(profile.adapterId === "codex-cli"
-      ? { sandbox: agentAccess === "full" ? "danger-full-access" : "workspace-write" }
-      : {}),
-  };
-}
-
-export function supportsAskIntent(adapterId: string): boolean {
-  return adapterId === "codex-cli" || adapterId === "claude-code";
-}
-
-export function defaultAgentAutonomyPolicy(): AgentAutonomyPolicy {
-  return {
-    enabled: true,
-    listAgents: "allow",
-    sendMessage: "ask",
-    spawnAgent: "ask",
-    handoffTask: "ask",
-    requestReview: "ask",
-    resolveFileConflict: "ask",
-    maxDepth: 2,
-    maxChildrenPerAgent: 3,
-    maxConcurrentAgents: 8,
-    maxActionsPerMinute: 20,
-  };
-}
-
-export function normalizeAgentAutonomyPolicy(policy: AgentAutonomyPolicy): AgentAutonomyPolicy {
-  const mode = (value: unknown) => ["allow", "ask", "deny"].includes(String(value))
-    ? value as AgentAutonomyPolicy["listAgents"]
-    : "deny";
-  const bounded = (value: unknown, fallback: number, max: number) => Math.min(max, Math.max(1,
-    typeof value === "number" && Number.isFinite(value) ? Math.round(value) : fallback));
-  return {
-    enabled: policy.enabled !== false,
-    listAgents: mode(policy.listAgents),
-    sendMessage: mode(policy.sendMessage),
-    spawnAgent: mode(policy.spawnAgent),
-    handoffTask: mode(policy.handoffTask),
-    requestReview: mode(policy.requestReview),
-    resolveFileConflict: mode(policy.resolveFileConflict),
-    maxDepth: bounded(policy.maxDepth, 2, 4),
-    maxChildrenPerAgent: bounded(policy.maxChildrenPerAgent, 3, 8),
-    maxConcurrentAgents: bounded(policy.maxConcurrentAgents, 8, 16),
-    maxActionsPerMinute: bounded(policy.maxActionsPerMinute, 20, 60),
-  };
-}
-
-export function agentAutonomyPolicyFromSettings(settings: JsonObject): AgentAutonomyPolicy {
-  const source = settings.agentAutonomyPolicy;
-  if (!source || typeof source !== "object" || Array.isArray(source)) return defaultAgentAutonomyPolicy();
-  return normalizeAgentAutonomyPolicy({
-    ...defaultAgentAutonomyPolicy(),
-    ...source as Partial<AgentAutonomyPolicy>,
-  });
-}
-
-export function agentLaunchConfig(profile?: AgentProfile, agentAccess?: AgentAccessMode, intent: AgentSessionIntent = "code") {
-  const access = agentAccess ? agentProjectAccessConfig(profile, agentAccess, intent) : {};
-  const launchProfile = profile && typeof access.approvalPolicy === "string"
-    ? { ...profile, approvalPolicy: access.approvalPolicy }
-    : profile;
-  const args = agentLaunchArgs(launchProfile);
-  if (profile?.adapterId === "pi-coding-agent" && agentAccess) {
-    args.push(agentAccess === "full" ? "--approve" : "--no-approve");
-  }
-  return {
-    args,
-    ...(profile ? { provider: profile.provider, model: profile.model, thinking: profile.thinking } : {}),
-    ...(profile?.approvalPolicy ? { approvalPolicy: profile.approvalPolicy } : {}),
-    ...access,
-  };
-}
-
-export function agentReadinessArgs(profile?: AgentProfile, agentAccess?: AgentAccessMode, intent: AgentSessionIntent = "code"): string[] {
-  return intent === "ask"
-    ? agentLaunchArgs(profile)
-    : agentLaunchConfig(profile, agentAccess, intent).args;
-}
-
-function agentVerificationConfig(profile?: AgentProfile, agentAccess?: AgentAccessMode) {
-  return profile?.adapterId === "opencode"
-    ? agentLaunchConfig(profile, agentAccess)
-    : { args: agentReadinessArgs(profile, agentAccess) };
-}
-
-export function staleAdapterAfterProfileChange(
-  adapter: Adapter,
-  previousProfile?: AgentProfile,
-  nextProfile?: AgentProfile,
-): Adapter {
-  if (
-    adapter.id !== previousProfile?.adapterId ||
-    adapter.id !== nextProfile?.adapterId ||
-    adapter.probe?.verificationStatus !== "verified" ||
-    JSON.stringify(agentVerificationConfig(previousProfile)) ===
-      JSON.stringify(agentVerificationConfig(nextProfile))
-  ) {
-    return adapter;
-  }
-  return {
-    ...adapter,
-    probe: {
-      ...adapter.probe,
-      verificationStatus: "stale",
-      message: "Agent launch configuration changed since verification. Verify again.",
-    },
-  };
 }
 
 function stressCommand(platform: string): string {
@@ -8514,143 +8208,6 @@ export function dedupeActivity(items: ActivityEvent[]): ActivityEvent[] {
     .slice(0, 50);
 }
 
-export function applyCoordinationEvents(
-  current: OpsState,
-  response: CoordinationEvents,
-  agentAliases: Record<string, string> = {},
-): OpsState {
-  let cards = normalizeOpsAgentIdentities(current, agentAliases).cards;
-  for (const event of response.events) {
-    cards = cards.map((card) => {
-      if (card.id !== event.taskId) return card;
-      const callsign = canonicalOpsAgentId(event.callsign, agentAliases);
-      const contractProposal = ["completed", "done"].includes(event.status)
-        ? parseOpsTaskContractProposal(event.handoff ?? "")
-        : undefined;
-      const contractApplies = contractProposal?.taskId === card.id;
-      const contractHandoff = contractApplies ? withoutOpsTaskContractProposal(event.handoff ?? "") : event.handoff ?? "";
-      const parsedReport = parseOpsTaskReportHandoff(contractHandoff);
-      const visibleHandoff = parsedReport.evidence;
-      const maintenanceAgent = Boolean(card.taskLane?.cleanup?.requiresIntegration && (card.events ?? []).some((entry) =>
-        entry.id.startsWith("manual:maintenance:") && entry.targetId === callsign));
-      const agentStatuses = { ...card.agentStatuses, [callsign]: event.status };
-      const agentFiles = { ...card.agentFiles, [callsign]: event.expectedFiles };
-      let columnId = card.columnId;
-      const statuses = Object.values(agentStatuses);
-      if (["blocked", "needs_input", "failed", "disconnected", "review"].includes(event.status)) columnId = columnIdForRole(current, "review");
-      else if (event.status === "paused") columnId = columnIdForRole(current, "queued");
-      else if (event.status === "completed" && statuses.every((status) => status === "completed" || status === "done")) columnId = columnIdForRole(current, "review");
-      else if (event.status === "done" && statuses.every((status) => status === "done")) columnId = columnIdForRole(current, "review");
-      else if ((event.status === "running" || event.status === "in_progress") && !maintenanceAgent) columnId = columnIdForRole(current, "active");
-      const kind = coordinationEventKind({ ...event, callsign }, card);
-      const reported = ["completed", "done"].includes(event.status);
-      const report = reported ? {
-        status: "reported" as const,
-        summary: parsedReport.summary || (visibleHandoff || event.note || "Worker completed the task.").split(/\r?\n/)[0].slice(0, 500),
-        evidence: visibleHandoff || event.note || "Worker reported completion.",
-        checks: parsedReport.checks,
-        risks: parsedReport.risks,
-        reportedAt: event.timestamp,
-        agentId: callsign,
-      } : card.report;
-      const reconciliation = reported ? {
-        status: card.reviewPolicy === "human" ? "needs_human" as const : "queued" as const,
-        attempts: card.reconciliation?.attempts ?? 0,
-        message: card.reviewPolicy === "human" ? "This task explicitly requires human acceptance." : "Worker evidence is ready for automatic reconciliation.",
-        updatedAt: event.timestamp,
-      } : card.reconciliation;
-      return appendOpsTaskEvent({
-        ...card,
-        columnId,
-        agentStatuses,
-        agentFiles,
-        expectedFiles: [...new Set(Object.values(agentFiles).flat())],
-        lastNote: visibleHandoff || event.note || card.lastNote,
-        definitionOfDone: card.definitionOfDone?.trim() || (contractApplies ? contractProposal.definitionOfDone : ""),
-        constraints: card.constraints?.trim() || (contractApplies ? contractProposal.constraints : ""),
-        verificationCommand: card.verificationCommand?.trim() || (contractApplies ? contractProposal.verificationCommand : ""),
-        verificationRun: contractApplies ? undefined : card.verificationRun,
-        runProgress: event.progress ?? card.runProgress,
-        approvalAttempt: undefined,
-        report,
-        reconciliation,
-        taskLane: reported && card.taskLane?.cleanup?.requiresIntegration
-          ? { ...card.taskLane, cleanup: { ...card.taskLane.cleanup, retryAt: undefined } }
-          : card.taskLane,
-        startedAt: card.startedAt || (["running", "in_progress"].includes(event.status) ? event.timestamp : undefined),
-        completedAt: columnId === columnIdForRole(current, "done")
-          ? event.timestamp
-          : ["running", "in_progress"].includes(event.status) ? undefined : card.completedAt,
-        pausedAt: event.status === "paused" ? event.timestamp : ["running", "in_progress"].includes(event.status) ? undefined : card.pausedAt,
-        paused: event.status === "paused" ? true : ["running", "in_progress"].includes(event.status) ? false : card.paused,
-      }, {
-        id: event.id,
-        kind,
-        timestamp: event.timestamp,
-        message: visibleHandoff || event.note || coordinationStatusLabel(event.status),
-        callsign,
-        files: event.expectedFiles,
-        status: event.status,
-        runId: event.runId ?? event.progress?.runId,
-      });
-    });
-  }
-  return { ...current, cards, eventCursors: response.cursors };
-}
-
-function opsAgentIdentityKey(value: string): string {
-  return value.trim().toLocaleLowerCase();
-}
-
-function canonicalOpsAgentId(value: string, aliases: Record<string, string>): string {
-  return aliases[opsAgentIdentityKey(value)] ?? value;
-}
-
-export function opsAgentAliases(nodes: Array<Pick<CanvasNode, "id" | "title">>): Record<string, string> {
-  const titles = new Map<string, string[]>();
-  const aliases: Record<string, string> = {};
-  for (const node of nodes) {
-    aliases[opsAgentIdentityKey(node.id)] = node.id;
-    const key = opsAgentIdentityKey(node.title);
-    titles.set(key, [...(titles.get(key) ?? []), node.id]);
-  }
-  for (const [title, ids] of titles) {
-    if (ids.length === 1) aliases[title] = ids[0];
-  }
-  return aliases;
-}
-
-export function normalizeOpsAgentIdentities(current: OpsState, aliases: Record<string, string>): OpsState {
-  if (!Object.keys(aliases).length) return current;
-  return {
-    ...current,
-    cards: current.cards.map((card) => {
-      const agentStatuses: Record<string, string> = {};
-      for (const [id, status] of Object.entries(card.agentStatuses)) {
-        agentStatuses[canonicalOpsAgentId(id, aliases)] = status;
-      }
-      const agentFiles: Record<string, string[]> = {};
-      for (const [id, files] of Object.entries(card.agentFiles ?? {})) {
-        const canonicalId = canonicalOpsAgentId(id, aliases);
-        agentFiles[canonicalId] = [...new Set([...(agentFiles[canonicalId] ?? []), ...files])];
-      }
-      return {
-        ...card,
-        assigneeIds: [...new Set(card.assigneeIds.map((id) => canonicalOpsAgentId(id, aliases)))],
-        reviewerId: card.reviewerId ? canonicalOpsAgentId(card.reviewerId, aliases) : undefined,
-        agentStatuses,
-        agentFiles,
-        expectedFiles: [...new Set([...card.expectedFiles, ...Object.values(agentFiles).flat()])],
-        events: card.events?.map((event) => ({
-          ...event,
-          callsign: event.callsign ? canonicalOpsAgentId(event.callsign, aliases) : undefined,
-          targetId: event.targetId ? canonicalOpsAgentId(event.targetId, aliases) : undefined,
-        })),
-      };
-    }),
-  };
-}
-
 export function terminalFrameRuntimeStatus(runtime: Pick<PaneRuntime, "structured" | "status">): string {
   return runtime.structured ? runtime.status : "running";
 }
@@ -8661,194 +8218,6 @@ export function supportsAttachedTerminal(runtime: Pick<PaneRuntime, "structured"
 
 export function shouldReloadStickerLens(surface: ShellSurface, hasProject: boolean, reloadPending: boolean): boolean {
   return reloadPending && hasProject && (surface === "terminal" || surface === "ops");
-}
-
-function coordinationEventKind(event: CoordinationEvents["events"][number], card: OpsCard): OpsTaskEvent["kind"] {
-  if (event.handoff) return "handoff";
-  if (["blocked", "needs_input", "failed", "disconnected"].includes(event.status)) return "blocker";
-  if (event.status === "review") return "review";
-  if (event.status === "completed" || event.status === "done") return "completion";
-  if (event.status === "paused") return "pause";
-  if (["running", "in_progress"].includes(event.status) && !card.agentStatuses[event.callsign]) return "assignment";
-  return "update";
-}
-
-function coordinationStatusLabel(status: string): string {
-  return resolveRunState(status).label;
-}
-
-function appendOpsTaskEvent(card: OpsCard, event: OpsTaskEvent): OpsCard {
-  const events = card.events ?? [];
-  if (events.some((candidate) => candidate.id === event.id)) return card;
-  return { ...card, events: [...events, event].slice(-80) };
-}
-
-export function applyOpsPauseRequest(
-  current: OpsState,
-  cardId: string,
-  agentId?: string,
-  timestamp = new Date().toISOString(),
-): OpsState {
-  return {
-    ...current,
-    cards: current.cards.map((card) => card.id === cardId
-      ? appendOpsTaskEvent({
-          ...card,
-          columnId: card.assigneeIds.length ? card.columnId : columnIdForRole(current, "queued"),
-          lastNote: card.assigneeIds.length
-            ? "Pause requested; waiting for the agent to report paused."
-            : "Returned to Ready because no agent was assigned.",
-        }, {
-          id: `manual:pause-request:${timestamp}:${agentId ?? ""}`,
-          kind: "update",
-          timestamp,
-          targetId: agentId,
-          message: card.assigneeIds.length ? "Pause requested" : "Returned to Ready; no agent was assigned",
-        })
-      : card),
-  };
-}
-
-export function applyOpsOrchestration(
-  current: OpsState,
-  cardId: string,
-  action: OpsOrchestrationAction,
-  agentId?: string,
-  agentLabel?: string,
-  timestamp = new Date().toISOString(),
-): OpsState {
-  return {
-    ...current,
-    cards: current.cards.map((card) => {
-      if (card.id !== cardId) return card;
-      if (action === "complete" && !opsCanCompleteWithOverride(card)) return card;
-      const target = agentLabel || agentId;
-      const baseEvent = {
-        id: `manual:${action}:${timestamp}:${agentId ?? ""}`,
-        timestamp,
-        targetId: agentId,
-      };
-      if (action === "assign" || action === "transfer" || action === "resume") {
-        const sourceId = card.assigneeIds[0];
-        const source = sourceId ? card.assignee || sourceId : undefined;
-        const message = action === "resume"
-          ? "Work resumed"
-          : action === "transfer"
-          ? `${source || "Previous owner"} handed off to ${target || "a new owner"}`
-          : target ? `Task assigned to ${target}` : "Task assigned";
-        return appendOpsTaskEvent({
-          ...card,
-          columnId: columnIdForRole(current, "active"),
-          assigneeIds: agentId ? [agentId] : card.assigneeIds,
-          assignee: target || card.assignee,
-          agentStatuses: agentId ? { [agentId]: "assigned" } : card.agentStatuses,
-          startedAt: card.startedAt || timestamp,
-          completedAt: undefined,
-          pausedAt: undefined,
-          paused: false,
-          reviewerId: undefined,
-          verificationRun: undefined,
-          approvalAttempt: undefined,
-          report: undefined,
-          reconciliation: undefined,
-          retryAt: undefined,
-          steeringDirective: card.steeringDirective?.kind === "file_conflict" ? undefined : card.steeringDirective,
-        }, { ...baseEvent, kind: action === "transfer" ? "handoff" : action === "resume" ? "update" : "assignment", message, callsign: action === "transfer" ? sourceId : undefined });
-      }
-      if (action === "review") {
-        return appendOpsTaskEvent({
-          ...card,
-          columnId: columnIdForRole(current, "review"),
-          reviewerId: agentId,
-          pausedAt: undefined,
-          paused: false,
-          approvalAttempt: undefined,
-        }, { ...baseEvent, kind: "update", message: target ? `Review requested from ${target}` : "Review requested", callsign: card.assigneeIds[0] });
-      }
-      if (action === "pause") {
-        return appendOpsTaskEvent({
-          ...card,
-          columnId: columnIdForRole(current, "queued"),
-          agentStatuses: Object.fromEntries(Object.keys(card.agentStatuses).map((id) => [id, "paused"])),
-          pausedAt: timestamp,
-          paused: true,
-          approvalAttempt: undefined,
-        }, { ...baseEvent, kind: "pause", message: "Work paused" });
-      }
-      if (action === "release") {
-        return appendOpsTaskEvent({
-          ...card,
-          columnId: columnIdForRole(current, "queued"),
-          assignee: "Unassigned",
-          assigneeIds: [],
-          reviewerId: undefined,
-          agentStatuses: {},
-          agentFiles: undefined,
-          startedAt: undefined,
-          completedAt: undefined,
-          pausedAt: undefined,
-          paused: false,
-          verificationRun: undefined,
-          approvalAttempt: undefined,
-          runProgress: undefined,
-          steeringDirective: undefined,
-        }, { ...baseEvent, kind: "update", message: "Returned to Ready; previous ownership released" });
-      }
-      return appendOpsTaskEvent({
-        ...card,
-        columnId: columnIdForRole(current, "done"),
-        agentStatuses: Object.fromEntries(Object.keys(card.agentStatuses).map((id) => [id, "done"])),
-        completedAt: timestamp,
-        pausedAt: undefined,
-        paused: false,
-        approvalAttempt: undefined,
-      }, { ...baseEvent, kind: "completion", message: action === "approve" ? "Reconciled and integrated" : "Completed with human override" });
-    }),
-  };
-}
-
-export function rollbackOptimisticOpsAgentStart(
-  current: OpsState,
-  snapshot: OpsCard,
-  nodeId: string,
-  eventId: string,
-  role: OpsAgentRole,
-  preserveTaskState = false,
-): OpsState {
-  return {
-    ...current,
-    cards: current.cards.map((card) => {
-      if (card.id !== snapshot.id) return card;
-      const events = card.events ?? [];
-      const optimisticEventIndex = events.findIndex((event) => event.id === eventId);
-      if (optimisticEventIndex < 0) return card;
-      const superseded = events
-        .slice(optimisticEventIndex + 1)
-        .some((event) => !event.id.startsWith("manual:task-lane:"));
-      if (superseded) return card;
-      const stillOwnedByOptimisticAgent = preserveTaskState
-        ? card.taskLane?.cleanup?.agentId === nodeId
-        : role === "reviewer"
-        ? card.reviewerId === nodeId
-        : card.assigneeIds.length === 1 && card.assigneeIds[0] === nodeId;
-      if (!stillOwnedByOptimisticAgent) return card;
-      return {
-        ...card,
-        columnId: snapshot.columnId,
-        assignee: snapshot.assignee,
-        assigneeIds: snapshot.assigneeIds,
-        agentStatuses: snapshot.agentStatuses,
-        startedAt: snapshot.startedAt,
-        completedAt: snapshot.completedAt,
-        pausedAt: snapshot.pausedAt,
-        paused: snapshot.paused,
-        reviewerId: snapshot.reviewerId,
-        verificationRun: snapshot.verificationRun,
-        approvalAttempt: snapshot.approvalAttempt,
-        events: events.filter((event) => event.id !== eventId),
-      };
-    }),
-  };
 }
 
 function neighborPane(
@@ -8876,18 +8245,6 @@ function neighborPane(
   return candidates.sort((left, right) => left.score - right.score)[0]?.id ?? currentId;
 }
 
-function stringValue(value: JsonObject, key: string): string | undefined {
-  return typeof value[key] === "string" ? value[key] : undefined;
-}
-
-function numberValue(value: JsonObject, key: string): number | undefined {
-  return typeof value[key] === "number" ? value[key] : undefined;
-}
-
-function message(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause);
-}
-
 async function probeAdapters(adapters: Adapter[], profiles: AgentProfile[], agentAccess?: AgentAccessMode): Promise<Adapter[]> {
   return Promise.all(adapters.map(async (adapter) => {
     if (!adapter.enabled || adapter.id === "generic-shell" || !adapter.supportsStructured) {
@@ -8904,39 +8261,6 @@ async function probeAdapters(adapters: Adapter[], profiles: AgentProfile[], agen
       return adapter;
     }
   }));
-}
-
-export function parseOpsTaskReportHandoff(value: string): { summary: string; checks: string[]; risks: string[]; evidence: string } {
-  const marker = "wheeljack.report ";
-  let summary = "";
-  let checks: string[] = [];
-  let risks: string[] = [];
-  const evidenceLines: string[] = [];
-  for (const line of value.split(/\r?\n/)) {
-    if (!line.trimStart().startsWith(marker)) {
-      evidenceLines.push(line);
-      continue;
-    }
-    try {
-      const payload = JSON.parse(line.trimStart().slice(marker.length)) as Record<string, unknown>;
-      summary = typeof payload.summary === "string" ? payload.summary.trim().slice(0, 500) : "";
-      checks = Array.isArray(payload.checks)
-        ? payload.checks.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim().slice(0, 500)).slice(0, 20)
-        : [];
-      risks = Array.isArray(payload.risks)
-        ? payload.risks.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim().slice(0, 500)).slice(0, 20)
-        : [];
-    } catch {
-      evidenceLines.push(line);
-    }
-  }
-  return { summary, checks, risks, evidence: evidenceLines.join("\n").trim() };
-}
-
-function percentile(values: number[], amount: number): number | undefined {
-  if (!values.length) return undefined;
-  const ordered = [...values].sort((left, right) => left - right);
-  return ordered[Math.min(ordered.length - 1, Math.floor(ordered.length * amount))];
 }
 
 function formatMs(value: number | undefined): ReactNode {
@@ -8976,474 +8300,8 @@ function projectSpecificationDocumentWrites(
   return projectDocumentWrites(state, documents, force).filter((write) => write.kind !== "kanban");
 }
 
-function projectDocumentName(kind: ProjectDocumentKind): string {
-  return `${kind.toUpperCase()}.md`;
-}
-
 function projectDocumentTemplate(kind: "prd" | "tdd", name: string): string {
   return kind === "prd"
     ? `# ${name} product requirements\n\n## Outcome\n\nDescribe the user-visible outcome.\n\n## Workflow\n\n1. Define the primary workflow.\n2. Identify approval and recovery points.\n\n## Constraints\n\n- Local-first by default.\n- Preserve existing project and session data.\n\n## Acceptance criteria\n\n- The workflow is usable with keyboard and screen reader.\n- Packaged Windows and macOS builds behave consistently.\n`
     : `# ${name} technical design\n\n## Architecture\n\nReact owns presentation; wheeljack-core owns durable state and native sessions.\n\n## Data contracts\n\nDocument protocol-v2 requests, events, and recovery behavior.\n\n## Risks\n\n- Terminal fidelity under concurrent output.\n- Platform differences between WebView2 and WKWebView.\n\n## Validation\n\n- Focused reducer and host tests.\n- Actual Tauri runtime interaction.\n- Packaged smoke test on Windows and macOS.\n`;
-}
-
-export function parseAgentTaskCardProposals(text: string): AgentTaskCardProposal[] {
-  const marker = "wheeljack.task_cards ";
-  const values: string[] = [text];
-  try {
-    const visit = (value: unknown) => {
-      if (typeof value === "string") values.push(value);
-      else if (Array.isArray(value)) value.forEach(visit);
-      else if (value && typeof value === "object") Object.values(value).forEach(visit);
-    };
-    visit(JSON.parse(text));
-  } catch {
-    // Raw line protocols are valid too.
-  }
-  const proposals = new Map<string, AgentTaskCardProposal>();
-  for (const value of values) {
-    for (const line of value.split(/\r?\n/)) {
-      const index = line.indexOf(marker);
-      if (index < 0) continue;
-      try {
-        const raw = JSON.parse(line.slice(index + marker.length)) as Record<string, unknown>;
-        if (typeof raw.requestId !== "string" || !raw.requestId.trim() || !Array.isArray(raw.cards) || raw.cards.length < 1 || raw.cards.length > 8) continue;
-        const cards = raw.cards.flatMap((candidate): AgentTaskCardDraft[] => {
-          if (!candidate || typeof candidate !== "object") return [];
-          const card = candidate as Record<string, unknown>;
-          const priority = typeof card.priority === "string" ? card.priority : "normal";
-          const reviewPolicy = typeof card.reviewPolicy === "string" ? card.reviewPolicy : "agent";
-          const dependencyKeys = card.dependencyKeys ?? [];
-          const existingDependencyIds = card.existingDependencyIds ?? [];
-          const workerSpecialist = specialistSuggestion(card.workerSpecialist);
-          const reviewerSpecialist = specialistSuggestion(card.reviewerSpecialist);
-          if (
-            typeof card.key !== "string"
-            || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(card.key)
-            || typeof card.title !== "string"
-            || !card.title.trim()
-            || typeof card.detail !== "string"
-            || !card.detail.trim()
-            || !["low", "normal", "high"].includes(priority)
-            || typeof card.definitionOfDone !== "string"
-            || !card.definitionOfDone.trim()
-            || typeof card.verificationCommand !== "string"
-            || !card.verificationCommand.trim()
-            || !["human", "agent", "either"].includes(reviewPolicy)
-            || !Array.isArray(dependencyKeys)
-            || dependencyKeys.some((key) => typeof key !== "string")
-            || !Array.isArray(existingDependencyIds)
-            || existingDependencyIds.some((id) => typeof id !== "string")
-            || (card.workerSpecialist !== undefined && !workerSpecialist)
-            || (card.reviewerSpecialist !== undefined && !reviewerSpecialist)
-          ) return [];
-          return [{
-            key: card.key,
-            title: card.title.trim(),
-            detail: card.detail.trim(),
-            priority: priority as AgentTaskCardDraft["priority"],
-            definitionOfDone: card.definitionOfDone.trim(),
-            constraints: typeof card.constraints === "string" ? card.constraints.trim() : "",
-            verificationCommand: card.verificationCommand.trim(),
-            reviewPolicy: reviewPolicy as AgentTaskCardDraft["reviewPolicy"],
-            dependencyKeys: dependencyKeys.map((key) => key.trim()),
-            existingDependencyIds: existingDependencyIds.map((id) => id.trim()),
-            workerSpecialist,
-            reviewerSpecialist,
-          }];
-        });
-        if (cards.length !== raw.cards.length || new Set(cards.map((card) => card.key)).size !== cards.length) continue;
-        const proposal = { requestId: raw.requestId, cards };
-        proposals.set(JSON.stringify(proposal), proposal);
-      } catch {
-        // Ignore partial streaming lines until the complete proposal arrives.
-      }
-    }
-  }
-  return [...proposals.values()];
-}
-
-export function agentTaskCardsFromProposal(
-  proposal: AgentTaskCardProposal,
-  state: OpsState,
-  createId: () => string = () => crypto.randomUUID().replaceAll("-", ""),
-): OpsCard[] {
-  const existingIds = new Set(state.cards.map((card) => card.id));
-  const knownTitles = new Set(state.cards.map((card) => card.title.trim().toLocaleLowerCase()));
-  const idsByKey = new Map(proposal.cards.map((card) => [card.key, createId()]));
-  const visiting = new Set<string>();
-  const visited = new Set<string>();
-  const visit = (key: string) => {
-    if (visited.has(key)) return;
-    if (visiting.has(key)) throw new Error("New task dependencies contain a cycle.");
-    const card = proposal.cards.find((candidate) => candidate.key === key);
-    if (!card) throw new Error(`New task dependency ${key} does not exist.`);
-    visiting.add(key);
-    for (const dependencyKey of card.dependencyKeys) visit(dependencyKey);
-    visiting.delete(key);
-    visited.add(key);
-  };
-  for (const card of proposal.cards) {
-    const normalizedTitle = card.title.trim().toLocaleLowerCase();
-    if (knownTitles.has(normalizedTitle)) throw new Error(`Task title already exists: ${card.title}`);
-    knownTitles.add(normalizedTitle);
-    if (card.dependencyKeys.includes(card.key)) throw new Error(`Task ${card.title} cannot depend on itself.`);
-    if (card.existingDependencyIds.some((id) => !existingIds.has(id))) throw new Error(`Task ${card.title} references an unknown existing dependency.`);
-    visit(card.key);
-  }
-  const queuedColumnId = columnIdForRole(state, "queued");
-  return proposal.cards.map((card) => ({
-    id: idsByKey.get(card.key)!,
-    columnId: queuedColumnId,
-    title: card.title,
-    detail: card.detail,
-    assignee: "Unassigned",
-    priority: card.priority,
-    assigneeIds: [],
-    agentStatuses: {},
-    expectedFiles: [],
-    lastNote: "",
-    definitionOfDone: card.definitionOfDone,
-    constraints: card.constraints,
-    verificationCommand: card.verificationCommand,
-    reviewPolicy: card.reviewPolicy,
-    workerSpecialist: card.workerSpecialist,
-    reviewerSpecialist: card.reviewerSpecialist,
-    dependencyIds: [...new Set([
-      ...card.dependencyKeys.map((key) => idsByKey.get(key)!),
-      ...card.existingDependencyIds,
-    ])],
-  }));
-}
-
-export function parseProjectDocumentProposals(line: string): AgentProjectDocumentProposal[] {
-  const values: string[] = [line];
-  try {
-    const visit = (value: unknown) => {
-      if (typeof value === "string") values.push(value);
-      else if (Array.isArray(value)) value.forEach(visit);
-      else if (value && typeof value === "object") Object.values(value).forEach(visit);
-    };
-    visit(JSON.parse(line));
-  } catch {
-    // Raw line protocols are valid too.
-  }
-  const proposals = new Map<string, AgentProjectDocumentProposal>();
-  for (const value of values) {
-    for (const candidate of value.split(/\r?\n/)) {
-      for (const marker of ["wheeljack.project_document ", "wheeljack.project_documents "]) {
-        const index = candidate.indexOf(marker);
-        if (index < 0) continue;
-        try {
-          const proposal = JSON.parse(candidate.slice(index + marker.length)) as Record<string, unknown>;
-          if (marker.endsWith("documents ")) {
-            const documents = proposal.documents as Record<string, unknown> | undefined;
-            if (
-              typeof proposal.requestId === "string" &&
-              documents &&
-              ["kanban", "prd", "tdd"].every((kind) => typeof documents[kind] === "string")
-            ) {
-              const parsed = {
-                requestId: proposal.requestId,
-                documents: {
-                  kanban: documents.kanban as string,
-                  prd: documents.prd as string,
-                  tdd: documents.tdd as string,
-                },
-              };
-              proposals.set(JSON.stringify(parsed), parsed);
-            }
-          } else if (
-            typeof proposal.requestId === "string" &&
-            ["kanban", "prd", "tdd"].includes(String(proposal.kind)) &&
-            typeof proposal.content === "string"
-          ) {
-            const parsed = proposal as { requestId: string; kind: ProjectDocumentKind; content: string };
-            proposals.set(JSON.stringify(parsed), parsed);
-          }
-        } catch {
-          // Ignore partial streaming lines until the complete proposal arrives.
-        }
-      }
-    }
-  }
-  return [...proposals.values()];
-}
-
-export function parseProjectDocumentProposal(line: string): AgentProjectDocumentProposal | undefined {
-  return parseProjectDocumentProposals(line)[0];
-}
-
-export function parseAgentControlRequests(text: string): AgentControlRequest[] {
-  const marker = "wheeljack.control ";
-  const values: string[] = [text];
-  try {
-    const visit = (value: unknown) => {
-      if (typeof value === "string") values.push(value);
-      else if (Array.isArray(value)) value.forEach(visit);
-      else if (value && typeof value === "object") Object.values(value).forEach(visit);
-    };
-    visit(JSON.parse(text));
-  } catch {
-    // Raw line protocols are valid too.
-  }
-  const requests = new Map<string, AgentControlRequest>();
-  for (const value of values) {
-    for (const line of value.split(/\r?\n/)) {
-      const index = line.indexOf(marker);
-      if (index < 0) continue;
-      try {
-        const raw = JSON.parse(line.slice(index + marker.length).trim()) as Record<string, unknown>;
-        const action = raw.action;
-        if (
-          typeof raw.id !== "string" ||
-          !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(raw.id) ||
-          !["list_agents", "send_message", "spawn_agent", "handoff_task", "request_review", "resolve_file_conflict"].includes(String(action))
-        ) continue;
-        const request: AgentControlRequest = {
-          id: raw.id,
-          action: action as AgentControlRequest["action"],
-          target: typeof raw.target === "string" ? raw.target : undefined,
-          message: typeof raw.message === "string" ? raw.message : undefined,
-          taskId: typeof raw.taskId === "string" ? raw.taskId : undefined,
-          adapterId: typeof raw.adapterId === "string" ? raw.adapterId : undefined,
-          files: Array.isArray(raw.files) ? raw.files.filter((file): file is string => typeof file === "string") : undefined,
-        };
-        if (
-          (["send_message", "spawn_agent"].includes(request.action) && !request.message?.trim()) ||
-          (request.action === "send_message" && !request.target?.trim()) ||
-          (["handoff_task", "request_review", "resolve_file_conflict"].includes(request.action) && !request.taskId?.trim()) ||
-          (request.action === "resolve_file_conflict" && (
-            !Array.isArray(raw.files) || raw.files.some((file) => typeof file !== "string")
-          ))
-        ) continue;
-        requests.set(request.id, request);
-      } catch {
-        // Ignore partial streaming lines until the complete directive arrives.
-      }
-    }
-  }
-  return [...requests.values()];
-}
-
-export function parseOpsTaskContractProposal(text: string): {
-  taskId: string;
-  definitionOfDone: string;
-  constraints: string;
-  verificationCommand: string;
-} | undefined {
-  const marker = "wheeljack.ops_contract ";
-  for (const line of text.split(/\r?\n/)) {
-    const index = line.indexOf(marker);
-    if (index < 0) continue;
-    try {
-      const raw = JSON.parse(line.slice(index + marker.length).trim()) as Record<string, unknown>;
-      if (
-        typeof raw.taskId !== "string" || !raw.taskId.trim() ||
-        typeof raw.definitionOfDone !== "string" || !raw.definitionOfDone.trim() ||
-        typeof raw.verificationCommand !== "string" || !raw.verificationCommand.trim()
-      ) continue;
-      return {
-        taskId: raw.taskId,
-        definitionOfDone: raw.definitionOfDone.trim(),
-        constraints: typeof raw.constraints === "string" ? raw.constraints.trim() : "",
-        verificationCommand: raw.verificationCommand.trim(),
-      };
-    } catch {
-      // Ignore malformed contract directives and leave the card visibly incomplete.
-    }
-  }
-  return undefined;
-}
-
-function withoutOpsTaskContractProposal(text: string): string {
-  return text.split(/\r?\n/)
-    .filter((line) => !line.includes("wheeljack.ops_contract "))
-    .join("\n")
-    .trim();
-}
-
-export function parseOpsDecompositionProposal(line: string): OpsDecompositionProposal | undefined {
-  const marker = "wheeljack.ops_decomposition ";
-  const values: string[] = [line];
-  try {
-    const visit = (value: unknown) => {
-      if (typeof value === "string") values.push(value);
-      else if (Array.isArray(value)) value.forEach(visit);
-      else if (value && typeof value === "object") Object.values(value).forEach(visit);
-    };
-    visit(JSON.parse(line));
-  } catch {
-    // Raw line protocols are valid too.
-  }
-  for (const value of values) {
-    const index = value.indexOf(marker);
-    if (index < 0) continue;
-    try {
-      const raw = JSON.parse(value.slice(index + marker.length)) as Record<string, unknown>;
-      if (typeof raw.requestId !== "string" || typeof raw.parentId !== "string" || !Array.isArray(raw.tasks) || raw.tasks.length < 2 || raw.tasks.length > 6) continue;
-      const tasks = raw.tasks.flatMap((candidate): OpsDecompositionTaskDraft[] => {
-        if (!candidate || typeof candidate !== "object") return [];
-        const task = candidate as Record<string, unknown>;
-        if (
-          typeof task.key !== "string" ||
-          !/^[a-z0-9][a-z0-9-]{0,39}$/.test(task.key) ||
-          typeof task.title !== "string" ||
-          typeof task.detail !== "string" ||
-          typeof task.definitionOfDone !== "string" ||
-          !task.definitionOfDone.trim() ||
-          typeof task.verificationCommand !== "string" ||
-          !task.verificationCommand.trim()
-        ) return [];
-        return [{
-          key: task.key,
-          title: task.title,
-          detail: task.detail,
-          definitionOfDone: typeof task.definitionOfDone === "string" ? task.definitionOfDone : "",
-          constraints: typeof task.constraints === "string" ? task.constraints : "",
-          verificationCommand: typeof task.verificationCommand === "string" ? task.verificationCommand : "",
-          expectedFiles: Array.isArray(task.expectedFiles) ? task.expectedFiles.filter((file): file is string => typeof file === "string") : [],
-          dependencyKeys: Array.isArray(task.dependencyKeys) ? task.dependencyKeys.filter((key): key is string => typeof key === "string") : [],
-          agentId: typeof task.agentId === "string" ? task.agentId : undefined,
-          workerSpecialist: specialistSuggestion(task.workerSpecialist),
-          reviewerSpecialist: specialistSuggestion(task.reviewerSpecialist),
-        }];
-      });
-      const keys = new Set(tasks.map((task) => task.key));
-      if (
-        tasks.length !== raw.tasks.length ||
-        raw.tasks.some((candidate) => {
-          if (!candidate || typeof candidate !== "object") return true;
-          const task = candidate as Record<string, unknown>;
-          return (task.workerSpecialist !== undefined && !specialistSuggestion(task.workerSpecialist))
-            || (task.reviewerSpecialist !== undefined && !specialistSuggestion(task.reviewerSpecialist));
-        }) ||
-        keys.size !== tasks.length ||
-        tasks.some((task) => task.dependencyKeys.some((key) => !keys.has(key) || key === task.key)) ||
-        opsDecompositionHasCycle(tasks)
-      ) continue;
-      return { requestId: raw.requestId, parentId: raw.parentId, tasks };
-    } catch {
-      // Ignore partial streaming lines until the complete proposal arrives.
-    }
-  }
-  return undefined;
-}
-
-function opsDecompositionTaskId(parentId: string, key: string) {
-  return `${parentId}:${key}`;
-}
-
-function opsDecompositionTaskPrompt(parent: OpsCard, task: OpsDecompositionTaskDraft) {
-  return [
-    `Work on Ops child task: ${task.title}`,
-    `Parent task: ${parent.title}`,
-    task.detail,
-    task.definitionOfDone ? `Definition of done:\n${task.definitionOfDone}` : "",
-    task.constraints ? `Constraints:\n${task.constraints}` : "",
-    task.verificationCommand ? `Verification:\n${task.verificationCommand}` : "",
-    task.expectedFiles.length ? `Expected files:\n${task.expectedFiles.map((file) => `- ${file}`).join("\n")}` : "",
-  ].filter(Boolean).join("\n\n");
-}
-
-export function preferencesFromSettings(settings: JsonObject): UiPreferences {
-  const stored = settings.desktopUiPreferences;
-  const source = stored && typeof stored === "object" ? stored as Partial<UiPreferences> : {};
-  const supportedSource = Object.fromEntries(
-    Object.entries(source).filter(([key]) => key !== "paneHeaderHeight" && key !== "showSuggestions"),
-  ) as Partial<UiPreferences>;
-  const expandedProjectIds = Array.isArray(source.expandedProjectIds)
-    ? [...new Set(source.expandedProjectIds.filter((id): id is string => typeof id === "string").slice(0, 128))]
-    : [];
-  const lastCanvasByProject = source.lastCanvasByProject && typeof source.lastCanvasByProject === "object" && !Array.isArray(source.lastCanvasByProject)
-    ? Object.fromEntries(Object.entries(source.lastCanvasByProject).filter((entry): entry is [string, string] => typeof entry[1] === "string").slice(0, 128))
-    : {};
-  const floorRailWidthByProject = source.floorRailWidthByProject && typeof source.floorRailWidthByProject === "object" && !Array.isArray(source.floorRailWidthByProject)
-    ? Object.fromEntries(Object.entries(source.floorRailWidthByProject)
-      .filter((entry): entry is [string, number] => typeof entry[1] === "number" && Number.isFinite(entry[1]))
-      .slice(0, 128)
-      .map(([projectId, width]) => [projectId, normalizeFloorRailWidth(width)]))
-    : {};
-  const customThemes = Array.isArray(source.customThemes) ? source.customThemes.flatMap((theme) => {
-    try {
-      return [validateTheme(theme)];
-    } catch {
-      return [];
-    }
-  }) : [];
-  return {
-    ...defaultUiPreferences,
-    ...supportedSource,
-    appearanceMode: source.appearanceMode === "system" ? "system" : "fixed",
-    fixedThemeId: typeof source.fixedThemeId === "string"
-      ? source.fixedThemeId
-      : source.theme === "paper" || settings.theme === "mono-light" ? "mono-light" : "mono-dark",
-    systemLightThemeId: typeof source.systemLightThemeId === "string" ? source.systemLightThemeId : "mono-light",
-    systemDarkThemeId: typeof source.systemDarkThemeId === "string" ? source.systemDarkThemeId : "mono-dark",
-    customThemes,
-    showStickerLensBackground: source.showStickerLensBackground !== false,
-    headingFontFamily: typeof source.headingFontFamily === "string" ? source.headingFontFamily : defaultUiPreferences.headingFontFamily,
-    sidebarCollapsed: source.sidebarCollapsed === true,
-    expandedProjectIds,
-    lastCanvasByProject,
-    floorRailWidthByProject,
-    utilityPanelWidth: Math.min(560, Math.max(320, typeof source.utilityPanelWidth === "number" ? source.utilityPanelWidth : 400)),
-    utilityPanelTab: source.utilityPanelTab === "git" || source.utilityPanelTab === "history" ? source.utilityPanelTab : "inbox",
-    theme: source.theme === "paper" || settings.theme === "mono-light" ? "paper" : "graphite",
-    uiFontFamily: typeof source.uiFontFamily === "string"
-      ? source.uiFontFamily === "Inter" ? "Inter Variable" : source.uiFontFamily
-      : normalizeUiFont(typeof settings.appFontFamily === "string" ? settings.appFontFamily : defaultUiPreferences.uiFontFamily),
-    codeFontFamily: typeof source.codeFontFamily === "string"
-      ? source.codeFontFamily
-      : typeof settings.monoFontFamily === "string" ? settings.monoFontFamily : defaultUiPreferences.codeFontFamily,
-    uiScale: normalizeUiScale(source.uiScale),
-  };
-}
-
-export function utilityPanelSelection(open: boolean, tab: UtilityPanelTab, requested: UtilityPanelTab) {
-  return { open: tab === requested ? !open : true, tab: requested };
-}
-
-export function normalizeUiFont(value: string): string {
-  return ["Segoe UI Variable Text", "Inter"].includes(value) ? defaultUiPreferences.uiFontFamily : value;
-}
-
-export function normalizeUiScale(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value)
-    ? Math.min(2, Math.max(.5, Math.round(value * 10) / 10))
-    : 1;
-}
-
-export function normalizeLegacyWindowsPreferences(settings: JsonObject): JsonObject | undefined {
-  if (settings.version !== 1) return undefined;
-  const fixedThemeId = typeof settings.fixedThemeId === "string" ? settings.fixedThemeId : "mono-dark";
-  const customThemes = Array.isArray(settings.customThemes) ? settings.customThemes : [];
-  const activeTheme = [...builtInThemes, ...customThemes]
-    .find((theme) => theme && typeof theme === "object" && "id" in theme && theme.id === fixedThemeId);
-  return {
-    theme: activeTheme && "variant" in activeTheme && activeTheme.variant === "light" ? "paper" : "graphite",
-    appearanceMode: settings.mode === "system" ? "system" : "fixed",
-    fixedThemeId,
-    systemLightThemeId: settings.systemLightThemeId,
-    systemDarkThemeId: settings.systemDarkThemeId,
-    customThemes,
-    uiFontFamily: settings.uiFontFamily,
-    codeFontFamily: settings.codeFontFamily,
-    uiFontSize: settings.uiFontSize,
-    terminalFontSize: settings.terminalFontSize,
-    sidebarWidth: settings.sidebarExpandedWidth,
-    showPaneActions: settings.showPaneActions,
-    showProjectPaths: settings.showProjectPaths,
-    showRecentActivity: settings.showRecentActivity,
-    showAgentRail: settings.showAgentRail,
-  };
-}
-
-function resolvedTheme(preferences: UiPreferences, systemUsesLight: boolean) {
-  const themes = [...builtInThemes, ...preferences.customThemes];
-  const id = preferences.appearanceMode === "system"
-    ? systemUsesLight ? preferences.systemLightThemeId : preferences.systemDarkThemeId
-    : preferences.fixedThemeId;
-  const requiredVariant = preferences.appearanceMode === "system" ? systemUsesLight ? "light" : "dark" : undefined;
-  return themes.find((theme) => theme.id === id && (!requiredVariant || theme.variant === requiredVariant))
-    ?? builtInThemes.find((theme) => theme.id === (requiredVariant === "light" ? "mono-light" : "mono-dark"))!;
 }

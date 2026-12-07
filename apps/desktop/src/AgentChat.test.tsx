@@ -1,3 +1,4 @@
+import { promptDelivery, promptPayload } from "./testFixtures";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
@@ -33,7 +34,7 @@ function runtime(overrides: Partial<PaneRuntime> = {}): PaneRuntime {
     adapterId: "codex-cli",
     structured: true,
     protocol: "codex-app-server",
-    capabilities: { cancel: true, interact: true, resume: true, attachedTerminal: false, imageInput: true },
+    capabilities: { cancel: true, interact: true, resume: true, attachedTerminal: false, imageInput: true, steer: false },
     status: "ready",
     transcript: "",
     structuredLines: [],
@@ -158,19 +159,19 @@ test("keeps the active turn visible and makes stop a distinct action", async () 
 test("shows durable prompt recovery actions", async () => {
   const user = userEvent.setup();
   const { callbacks } = renderChat({
-    promptDeliveries: [{
+    promptDeliveries: [promptDelivery({
       id: "delivery-one",
       sessionId: "session-one",
       seq: 2,
       mode: "next",
       state: "indeterminate",
-      payload: { prompt: "Check again", historyText: "Check again", imagePaths: [] },
+      payload: promptPayload({ prompt: "Check again", historyText: "Check again", imagePaths: [] }),
       revision: 1,
       attempts: 1,
       errorMessage: "Delivery could not be confirmed.",
       createdAt: "2026-08-28T00:00:00Z",
       updatedAt: "2026-08-28T00:00:01Z",
-    }],
+    })],
   });
   expect(screen.getByText("Delivery could not be confirmed.")).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "Retry" }));
@@ -181,18 +182,18 @@ test("edits a queued prompt atomically and preserves its images", async () => {
   const user = userEvent.setup();
   coreMocks.readImageAttachment.mockResolvedValue({ dataUrl: "data:image/png;base64,AA==" });
   const attachment = { path: "C:\\data\\queued.png", fileName: "queued.png", mimeType: "image/png" };
-  const delivery = {
+  const delivery = promptDelivery({
     id: "delivery-edit",
     sessionId: "session-one",
     seq: 3,
     mode: "next" as const,
     state: "queued" as const,
-    payload: { prompt: "Old prompt", historyText: "Old prompt", imagePaths: [attachment.path] },
+    payload: promptPayload({ prompt: "Old prompt", historyText: "Old prompt", imagePaths: [attachment.path] }),
     revision: 1,
     attempts: 0,
     createdAt: "2026-08-28T00:00:00Z",
     updatedAt: "2026-08-28T00:00:00Z",
-  };
+  });
   const { callbacks } = renderChat({
     status: "running",
     promptDeliveries: [delivery],
@@ -474,11 +475,11 @@ test("renders fenced code and sanitizes rich agent output", () => {
 
 
 function queuedDelivery() {
-  return {
+  return promptDelivery({
     id: "queued-edit-restore", sessionId: "session-one", seq: 9, mode: "next" as const,
-    state: "queued" as const, payload: { prompt: "Queued instruction", historyText: "Queued instruction", imagePaths: [] },
+    state: "queued" as const, payload: promptPayload({ prompt: "Queued instruction", historyText: "Queued instruction", imagePaths: [] }),
     revision: 1, attempts: 0, createdAt: "2026-09-05T00:00:00Z", updatedAt: "2026-09-05T00:00:00Z",
-  };
+  });
 }
 
 test("canceling or saving a queued edit restores the unrelated draft and attachments", async () => {

@@ -220,6 +220,93 @@ fn ops_scheduler_recovers_a_lease_owned_by_a_previous_process() {
     assert!(recover_ops_lease(&db, &lease.id, "failed").is_err());
 }
 
+fn overdue(db: &Connection, lease_id: &str) {
+    db.execute(
+        "UPDATE ops_task_leases SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+        params![lease_id],
+    )
+    .unwrap();
+}
+
+fn lease_state(db: &Connection, lease_id: &str) -> String {
+    db.query_row(
+        "SELECT state FROM ops_task_leases WHERE id = ?1",
+        params![lease_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+// A reloaded WebView cannot heartbeat the leases its previous instance claimed.
+// The lease must still hold while its agent runs, or the freed slot lets the
+// scheduler exceed the concurrency limit.
+#[test]
+fn ops_scheduler_keeps_a_lease_alive_while_its_agent_session_runs() {
+    let db = ops_db();
+    save_project_ops_state(&db, "project-1", &state(), None).unwrap();
+    configure_ops_scheduler(&db, "project-1", "canvas-1", true, false, 1, None).unwrap();
+    let lease = claim_ops_lease(&db, "project-1", "webview-before-reload")
+        .unwrap()
+        .unwrap();
+    db.execute(
+        "INSERT INTO nodes (id, canvas_id, kind, title, x, y, width, height, z_index, data_json, created_at, updated_at)
+         VALUES ('agent-node', 'canvas-1', 'agent_terminal', 'Agent', 0, 0, 1, 1, 1, ?1, 'now', 'now')",
+        params![json!({ "schedulerLeaseId": lease.id }).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO sessions (id, node_id, adapter_id, command_json, cwd, status, created_at, updated_at)
+         VALUES ('agent-session', 'agent-node', 'codex-cli', '[]', 'C:/project', 'running', 'now', 'now')",
+        [],
+    )
+    .unwrap();
+
+    // No heartbeat arrived in time, but the agent is still working.
+    overdue(&db, &lease.id);
+    assert!(tick_ops_scheduler(&db).unwrap().is_empty());
+    assert_eq!(lease_state(&db, &lease.id), "claimed");
+    assert!(claim_ops_lease(&db, "project-1", "webview-after-reload")
+        .unwrap()
+        .is_none());
+
+    // Once the session ends, the lease is only as alive as its heartbeats.
+    db.execute(
+        "UPDATE sessions SET status = 'completed' WHERE id = 'agent-session'",
+        [],
+    )
+    .unwrap();
+    overdue(&db, &lease.id);
+    let offered = tick_ops_scheduler(&db).unwrap();
+    assert_eq!(lease_state(&db, &lease.id), "expired");
+    assert_eq!(offered.len(), 1);
+}
+
+#[test]
+fn ops_scheduler_does_not_extend_a_lease_for_another_panes_session() {
+    let db = ops_db();
+    save_project_ops_state(&db, "project-1", &state(), None).unwrap();
+    configure_ops_scheduler(&db, "project-1", "canvas-1", true, false, 1, None).unwrap();
+    let lease = claim_ops_lease(&db, "project-1", "webview")
+        .unwrap()
+        .unwrap();
+    db.execute(
+        "INSERT INTO nodes (id, canvas_id, kind, title, x, y, width, height, z_index, data_json, created_at, updated_at)
+         VALUES ('other-node', 'canvas-1', 'agent_terminal', 'Other', 0, 0, 1, 1, 1, '{\"schedulerLeaseId\":\"another-lease\"}', 'now', 'now')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO sessions (id, node_id, adapter_id, command_json, cwd, status, created_at, updated_at)
+         VALUES ('other-session', 'other-node', 'codex-cli', '[]', 'C:/project', 'running', 'now', 'now')",
+        [],
+    )
+    .unwrap();
+
+    overdue(&db, &lease.id);
+    tick_ops_scheduler(&db).unwrap();
+    assert_eq!(lease_state(&db, &lease.id), "expired");
+}
+
 #[test]
 fn ops_scheduler_never_leases_objective_cards() {
     let db = ops_db();

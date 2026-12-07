@@ -47,6 +47,7 @@ struct BackupAttachment {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackupPreview {
     fingerprint: String,

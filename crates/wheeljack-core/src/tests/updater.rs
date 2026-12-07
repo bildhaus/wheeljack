@@ -449,3 +449,83 @@ impl Drop for EnvVarGuard {
         }
     }
 }
+
+fn signer(status: &str, team: Option<&str>) -> BuildSigner {
+    BuildSigner {
+        status: status.to_string(),
+        team: team.map(ToString::to_string),
+    }
+}
+
+#[test]
+fn update_publisher_is_pinned_to_the_installed_build() {
+    // An unsigned install has no publisher to pin; the checksum is all it has.
+    assert!(enforce_update_publisher(&signer("unsigned", None), &signer("unsigned", None)).is_ok());
+    assert!(
+        enforce_update_publisher(&signer("unsigned", None), &signer("valid", Some("TEAM1")))
+            .is_ok()
+    );
+    assert!(
+        enforce_update_publisher(&signer("not_applicable", None), &signer("unsigned", None))
+            .is_ok()
+    );
+
+    // A signed install never downgrades to an unsigned update.
+    let downgrade = enforce_update_publisher(&signer("valid", None), &signer("unsigned", None));
+    assert!(downgrade
+        .unwrap_err()
+        .to_string()
+        .contains("unsigned update"));
+
+    // A team-signed install only accepts its own team.
+    assert!(enforce_update_publisher(
+        &signer("valid", Some("TEAM1")),
+        &signer("valid", Some("TEAM1"))
+    )
+    .is_ok());
+    let other = enforce_update_publisher(
+        &signer("valid", Some("TEAM1")),
+        &signer("valid", Some("TEAM2")),
+    );
+    assert!(other
+        .unwrap_err()
+        .to_string()
+        .contains("different developer team (TEAM2)"));
+    let teamless =
+        enforce_update_publisher(&signer("valid", Some("TEAM1")), &signer("valid", None));
+    assert!(teamless
+        .unwrap_err()
+        .to_string()
+        .contains("different developer team (none)"));
+}
+
+#[test]
+fn codesign_team_identifier_is_parsed_and_ad_hoc_is_no_team() {
+    let signed = "Executable=/Applications/wheeljack.app/Contents/MacOS/wheeljack\nIdentifier=com.omershatz.wheeljack\nAuthority=Developer ID Application: Example (ABCDE12345)\nTeamIdentifier=ABCDE12345\nSealed Resources version=2";
+    assert_eq!(
+        parse_codesign_team_identifier(signed).as_deref(),
+        Some("ABCDE12345")
+    );
+    assert_eq!(
+        parse_codesign_team_identifier("Signature=adhoc\nTeamIdentifier=not set\n"),
+        None
+    );
+    assert_eq!(
+        parse_codesign_team_identifier("code object is not signed at all"),
+        None
+    );
+}
+
+#[test]
+fn installed_build_resolves_to_the_enclosing_app_bundle() {
+    assert_eq!(
+        enclosing_app_bundle(Path::new(
+            "/Applications/wheeljack.app/Contents/MacOS/wheeljack"
+        )),
+        Some(PathBuf::from("/Applications/wheeljack.app"))
+    );
+    assert_eq!(
+        enclosing_app_bundle(Path::new("/opt/wheeljack/wheeljack")),
+        None
+    );
+}

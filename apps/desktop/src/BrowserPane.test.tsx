@@ -1,3 +1,4 @@
+import { lifecycleRun } from "./testFixtures";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, vi } from "vitest";
@@ -9,7 +10,7 @@ vi.mock("./core", () => core);
 const node: CanvasNode = { id: "browser", canvasId: "canvas", kind: "browser_preview", title: "App", x: 0, y: 0, width: 600, height: 400, zIndex: 1, data: {}, createdAt: "", updatedAt: "" };
 let currentRun: LifecycleRun;
 beforeEach(() => {
-  currentRun = { id: "preview-run", projectId: "project", kind: "preview", state: "running", command: ["dev"], url: "http://127.0.0.1:4321/", startedAt: "", updatedAt: "" };
+  currentRun = lifecycleRun({ id: "preview-run", projectId: "project", kind: "preview", state: "running", command: ["dev"], url: "http://127.0.0.1:4321/", startedAt: "", updatedAt: "" });
   core.callCore.mockReset().mockImplementation(async (method: string) => {
     if (method === "project_lifecycle_inspect") return { trusted: true, hash: "trusted-hash", preview: { command: ["dev"] } };
     if (method === "project_lifecycle_current") return null;
