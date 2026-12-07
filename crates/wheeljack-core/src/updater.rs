@@ -435,6 +435,7 @@ pub(crate) fn enclosing_app_bundle(executable: &Path) -> Option<PathBuf> {
 
 /// Extracts `TeamIdentifier` from `codesign -dv` output. Ad-hoc signatures report
 /// `not set`, which is no team.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_codesign_team_identifier(output: &str) -> Option<String> {
     output
         .lines()
