@@ -119,7 +119,7 @@ export function ActionCard(props: ActionCardProps) {
     >{choice.label}</Button>)}</div>}
     {unresolvedQuestion && <Textarea
       className="wj-action-card-answer"
-      autoFocus={questionChoices.length === 0}
+      autoFocus={props.sticky && questionChoices.length === 0}
       aria-label="Answer the agent question"
       value={props.draft ?? ""}
       placeholder={props.placeholder ?? (questionChoices.length > 0 ? "Or type a custom answer…" : "Type your answer…")}

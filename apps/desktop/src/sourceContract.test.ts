@@ -984,7 +984,7 @@ test("separates activity and searchable session recall", () => {
   expect(appSource).toContain('callCore("session_search"');
   expect(appSource).toContain('callCore("session_transcript_page"');
   expect(appSource).toContain('callCore("session_clear_transcripts"');
-  expect(appSource).toContain("if (isLiveSessionStatus(item.status))");
+  expect(appSource).toContain('if ("id" in item && isLiveSessionStatus(item.status))');
   expect(paritySource).toContain("export function TranscriptDrawerSurface");
 });
 
@@ -1097,7 +1097,7 @@ test("sending from a disconnected chat resumes and submits in one action", () =>
   expect(resumeSource).toContain("resumeSessionId: priorSessionId");
   expect(resumeSource).toContain("prompt: effectivePrompt");
   expect(resumeSource).toContain("botStandingPrompt(submittedPrompt, snapshot)");
-  expect(resumeSource).toContain("Resume wheeljack task ${task.id}: ${task.title}");
+  expect(resumeSource).toContain('checkpointPrompt(task, opsActionPrompt(task, "assign"))');
   expect(resumeSource).toContain("card.reviewerId === runtime.nodeId");
   expect(resumeSource).not.toContain("slice(-8000)");
   expect(resumeSource).toContain("chatPreview:");
@@ -1368,7 +1368,10 @@ test("migrates legacy verification state without starting redundant verification
   expect(activationSource).toContain("const recoveredVerification =");
   expect(activationSource).toContain("await persistOpsQueued(nextOps, nextCanvas");
   expect(activationSource).toContain("recoverOpsVerificationRuns(");
-  expect(activationSource).toMatch(/normalizedOps,\s+new Set\(\),\s+new Set\(\),/);
+  expect(activationSource).toContain('card.report && card.verificationRun?.status === "running"');
+  const checkSource = appSource.slice(appSource.indexOf("const refreshChecks"), appSource.indexOf("const reconcileReportedTask"));
+  expect(checkSource).toContain('"session_statuses"');
+  expect(checkSource).toContain("finishVerification(item, run.sessionId");
   expect(appSource).not.toContain("const _runOpsVerification");
 
   const merged = mergeProjectDocuments(state, {

@@ -263,6 +263,9 @@ fn ops_scheduler_keeps_a_lease_alive_while_its_agent_session_runs() {
 
     // No heartbeat arrived in time, but the agent is still working.
     overdue(&db, &lease.id);
+    let result = preview(&db, state());
+    assert_eq!(result.claimed_task_ids, [lease.task_id]);
+    assert!(result.starts.is_empty());
     assert!(tick_ops_scheduler(&db).unwrap().is_empty());
     assert_eq!(lease_state(&db, &lease.id), "claimed");
     assert!(claim_ops_lease(&db, "project-1", "webview-after-reload")
@@ -483,4 +486,171 @@ fn ops_scheduler_blocks_only_hard_dependencies_and_future_retries() {
             "depends-on-archived".to_string()
         ])
     );
+}
+
+fn preview(db: &Connection, state: Value) -> OpsSchedulerPreview {
+    let changes = db.total_changes();
+    let result = preview_ops_scheduler(
+        db,
+        OpsSchedulerPreviewRequest {
+            project_id: "project-1".into(),
+            adapter_id: "codex-cli".into(),
+            concurrency_limit: 2,
+            state,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        db.total_changes(),
+        changes,
+        "preview must not write to SQLite"
+    );
+    result
+}
+
+#[test]
+fn paused_preview_matches_real_pickup_order_and_eligibility() {
+    let db = ops_db();
+    let mut plan = state();
+    plan["archivedCards"] = json!([{ "id": "archived" }]);
+    plan["cards"] = json!([
+        {"id":"parent","columnId":"queued"},
+        {"id":"paused","columnId":"queued","paused":true},
+        {"id":"assigned","columnId":"queued","assigneeIds":["agent"]},
+        {"id":"closed","columnId":"queued","taskLane":{"closedAt":"now"}},
+        {"id":"retry","columnId":"queued","retryAt":"2999-01-01T00:00:00Z"},
+        {"id":"blocked","columnId":"queued","dependencyIds":["unknown"]},
+        {"id":"one","parentId":"parent","columnId":"queued","dependencyIds":["archived"]},
+        {"id":"two","columnId":"queued","dependencyIds":["one"],"dependencyKinds":{"one":"soft"}},
+        {"id":"three","columnId":"queued","priority":"high"}
+    ]);
+    save_project_ops_state(&db, "project-1", &plan, None).unwrap();
+    configure_ops_scheduler(&db, "project-1", "canvas-1", true, true, 1, Some("old")).unwrap();
+    let result = preview(&db, plan);
+    assert_eq!(result.starts.len(), 2);
+    assert_eq!(result.waiting_task_ids, ["three"]);
+    assert!(result.claimed_task_ids.is_empty());
+    assert_eq!(result.starts[0].task_id, "one");
+    assert_eq!(result.starts[1].task_id, "two");
+    assert!(tick_ops_scheduler(&db).unwrap().is_empty());
+    configure_ops_scheduler(
+        &db,
+        "project-1",
+        "canvas-1",
+        true,
+        false,
+        2,
+        Some("codex-cli"),
+    )
+    .unwrap();
+    for start in result.starts {
+        let lease = claim_ops_lease(&db, "project-1", "owner").unwrap().unwrap();
+        assert_eq!(lease.task_id, start.task_id);
+        assert_eq!(lease.adapter_id, Some(start.adapter_id));
+    }
+}
+
+#[test]
+fn preview_preserves_pending_starts_and_ignores_ineligible_reservations() {
+    let db = ops_db();
+    let mut plan = state();
+    save_project_ops_state(&db, "project-1", &plan, None).unwrap();
+    configure_ops_scheduler(&db, "project-1", "canvas-1", true, false, 2, Some("old")).unwrap();
+    tick_ops_scheduler(&db).unwrap();
+    let claimed = claim_ops_lease(&db, "project-1", "owner").unwrap().unwrap();
+    configure_ops_scheduler(&db, "project-1", "canvas-1", true, false, 3, Some("new")).unwrap();
+    plan["cards"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"id":"added","columnId":"queued"}));
+    let result = preview(&db, plan.clone());
+    assert_eq!(result.claimed_task_ids, [claimed.task_id]);
+    assert_eq!(result.starts.len(), 2);
+    assert_eq!(result.starts[0].adapter_id, "old");
+    assert_eq!(result.starts[1].task_id, "added");
+    assert_eq!(result.starts[1].adapter_id, "new");
+    plan["cards"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|c| c["id"] != result.starts[0].task_id);
+    let edited = preview(&db, plan);
+    assert_eq!(edited.starts.len(), 1);
+    assert_eq!(edited.starts[0].task_id, "added");
+}
+
+#[test]
+fn run_history_scopes_sessions_to_the_project_without_requiring_live_nodes() {
+    let db = ops_db();
+    db.execute_batch(
+        r#"INSERT INTO projects (id, name, path, created_at, updated_at)
+             VALUES ('other', 'Other', '/other', 'now', 'now');
+           INSERT INTO canvases (id, project_id, name, camera_json, created_at, updated_at)
+             VALUES ('second', 'project-1', 'Second', '{}', 'now', 'now'),
+                    ('outside', 'other', 'Other', '{}', 'now', 'now');"#,
+    )
+    .unwrap();
+    for (id, canvas, source, task) in [
+        ("z", "canvas-1", "structured_agent", "task"),
+        ("a", "second", "structured_agent", "task"),
+        ("other", "outside", "structured_agent", "task"),
+        ("shell", "canvas-1", "pty", "task"),
+        ("chat", "canvas-1", "structured_agent", ""),
+    ] {
+        db.execute(
+            "INSERT INTO sessions (id, node_id, node_title, adapter_id, command_json, cwd, status, created_at, updated_at)
+             VALUES (?1, 'deleted', 'Builder', 'codex-cli', ?2, '/private', 'running', '2026-08-01T00:00:00Z', 'now')",
+            params![id, json!({"canvasId":canvas, "source":source, "taskId":task, "args":["private"]}).to_string()],
+        ).unwrap();
+    }
+    let before = db.total_changes();
+    let rows = load_ops_run_history(&db, "project-1").unwrap();
+    assert_eq!(db.total_changes(), before);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].session_id, "z");
+    assert_eq!(
+        serde_json::to_value(&rows[0]).unwrap(),
+        json!({
+            "sessionId": "a", "nodeId": "deleted", "agentName": "Builder", "taskId": "task",
+            "adapterId": "codex-cli", "cwd": "/private", "startedAt": "2026-08-01T00:00:00Z", "status": "running"
+        })
+    );
+}
+
+#[test]
+fn run_history_sums_observed_tokens_for_each_attempt_and_preserves_measured_zero() {
+    let db = ops_db();
+    db.execute_batch(
+        r#"INSERT INTO sessions (id, node_id, adapter_id, command_json, cwd, status, started_at, ended_at, exit_code, created_at, updated_at)
+             VALUES ('failed', 'worker', 'codex-cli', '{"source":"structured_agent","taskId":"task","canvasId":"canvas-1"}',
+                     '/repo', 'failed', '2026-08-01T01:00:00Z', '2026-08-01T01:10:00Z', 17, 'now', 'now'),
+                    ('retry', 'worker', 'codex-cli', '{"source":"structured_agent","taskId":"task","canvasId":"canvas-1","resumedFromSessionId":"failed","taskTitle":"Original task"}',
+                     '/repo', 'completed', '2026-08-01T02:00:00Z', '2026-08-01T02:10:00Z', 0, 'now', 'now');"#,
+    ).unwrap();
+    for (id, key, input, output) in [
+        ("failed", "1", 4, 1),
+        ("failed", "2", 6, 2),
+        ("retry", "1", 5, 0),
+    ] {
+        db.execute(
+            "INSERT INTO usage_records (session_id, source_event_key, adapter_id, provider_id, node_id, node_title, cwd,
+               occurred_at, input_tokens, output_tokens, cost_source, billing_classification, created_at, updated_at)
+             VALUES (?1, ?2, 'codex-cli', 'openai', 'worker', 'Worker', '/repo',
+               'now', ?3, ?4, 'unpriced', 'subscription', 'now', 'now')",
+            params![id, key, input, output],
+        ).unwrap();
+    }
+    let rows = load_ops_run_history(&db, "project-1").unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].exit_code, Some(17));
+    assert_eq!(rows[0].ended_at.as_deref(), Some("2026-08-01T01:10:00Z"));
+    assert_eq!(
+        (rows[0].input_tokens, rows[0].output_tokens),
+        (Some(10), Some(3))
+    );
+    assert_eq!(
+        (rows[1].input_tokens, rows[1].output_tokens),
+        (Some(5), Some(0))
+    );
+    assert_eq!(rows[1].resumed_from_session_id.as_deref(), Some("failed"));
+    assert_eq!(rows[1].task_title.as_deref(), Some("Original task"));
 }

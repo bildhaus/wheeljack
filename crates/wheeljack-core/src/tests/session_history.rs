@@ -142,6 +142,60 @@ fn session_history_transcript_search_and_clear_roundtrip() {
 }
 
 #[test]
+fn session_search_anchors_visible_hits_beyond_the_latest_page() {
+    let core = Core::new(test_init("session-search-anchor"), Arc::new(NullEventSink)).unwrap();
+    {
+        let db = core.lock_db().unwrap();
+        db.execute(
+            "INSERT INTO sessions (id, node_id, adapter_id, command_json, cwd, status, started_at, created_at, updated_at)
+             VALUES ('live', 'node', 'generic-shell', '{}', '.', 'running', 'now', 'now', 'now')",
+            [],
+        )
+        .unwrap();
+        let hidden = format!("{COORDINATION_PROMPT_HEADER} café");
+        let mut chunks = vec![
+            (1, "pty", hidden.as_bytes()),
+            (4, "pty", "before\n".as_bytes()),
+            (7, "pty", "👋 decafé Café!\n".as_bytes()),
+        ];
+        chunks.extend((8..520).map(|seq| (seq, "pty", b"later\n".as_slice())));
+        persist_session_stream_chunks(&db, "live", &chunks).unwrap();
+    }
+    let call = |command: &str, payload: Value| {
+        let request = json!({ "id": "anchor", "command": command, "payload": payload });
+        let response: Value = serde_json::from_str(&core.call_json(&request.to_string())).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        response["payload"].clone()
+    };
+    let hit = &call("session_search", json!({ "query": "cafe" }))[0];
+    assert_eq!(hit["matchSeq"], 7);
+    assert_eq!(hit["matchText"], "Café");
+    assert_eq!(hit["matchOffset"], 10);
+    let page = call(
+        "session_transcript_page",
+        json!({ "sessionId": "live", "fromSeq": hit["matchSeq"], "limit": 2, "visible": true }),
+    );
+    assert_eq!(page["text"], "👋 decafé Café!\nlater\n");
+    assert_eq!(page["startSeq"], 7);
+    assert_eq!(page["endSeq"], 8);
+    assert_eq!(page["hasMore"], true);
+    let tail = call(
+        "session_transcript_page",
+        json!({ "sessionId": "live", "fromSeq": 519, "limit": 1 }),
+    );
+    assert_eq!(tail["text"], "later\n");
+    assert_eq!(tail["hasMore"], false);
+    core.lock_db()
+        .unwrap()
+        .execute("DROP TABLE session_chunks_fts", [])
+        .unwrap();
+    let fallback = &call("session_search", json!({ "query": "later" }))[0];
+    assert_eq!(fallback["matchSeq"], 8);
+    assert_eq!(fallback["matchOffset"], 0);
+    assert_eq!(fallback["matchText"], "later");
+}
+
+#[test]
 fn session_history_transcript_chunks_stay_in_sequence_after_restart() {
     let init = test_init("sessions-restart");
     let core = Core::new(init.clone(), Arc::new(NullEventSink)).expect("core");

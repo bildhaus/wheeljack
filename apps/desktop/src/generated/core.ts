@@ -16,10 +16,12 @@ export type CoreCommands = {
   canvas_upsert_node: { request: CanvasUpsertNodeRequest, response: CanvasNodeDto },
   git_diff: { request: GitPathRequest, response: GitDiffDto },
   git_status: { request: GitStatusRequest, response: GitStatusDto },
+  ops_run_history: { request: ProjectIdRequest, response: Array<OpsRunSession> },
   ops_scheduler_claim: { request: OpsSchedulerClaimRequest, response: OpsTaskLease | null },
   ops_scheduler_configure: { request: OpsSchedulerConfigureRequest, response: OpsSchedulerConfig },
   ops_scheduler_finish: { request: OpsSchedulerFinishRequest, response: null },
   ops_scheduler_heartbeat: { request: OpsSchedulerHeartbeatRequest, response: OpsTaskLease },
+  ops_scheduler_preview: { request: OpsSchedulerPreviewRequest, response: OpsSchedulerPreview },
   ops_scheduler_recover: { request: OpsSchedulerRecoverRequest, response: OpsTaskLease },
   ops_scheduler_status: { request: OpsSchedulerProjectRequest, response: OpsSchedulerConfig | null },
   project_get: { request: ProjectIdRequest, response: ProjectDto },
@@ -300,7 +302,7 @@ export type GitPathRequest = { path: string, };
 
 export type GitStatusDto = { isRepo: boolean, pathExists: boolean, branch: string, dirty: boolean, githubRemote: boolean, changedFiles: Array<string>, worktrees: Array<GitWorktreeDto>, };
 
-export type GitStatusRequest = { path: string, includeWorktrees?: boolean, };
+export type GitStatusRequest = { path: string, includeWorktrees?: boolean, includeUntracked?: boolean, };
 
 export type GitTaskWorkspacePreservedDto = { path: string, reason: string, retryable: boolean, };
 
@@ -314,7 +316,7 @@ export type GitWorktreeCreateResult = { worktree: GitWorktreeDto, status: GitSta
 
 export type GitWorktreeDto = { path: string, branch: string, head: string, detached: boolean, bare: boolean, dirty: boolean, };
 
-export type GitWorktreeIntegrateRequest = { projectPath: string, worktreePath: string, expectedBranch: string, baseCommit: string, };
+export type GitWorktreeIntegrateRequest = { expectedSnapshotId: string, projectPath: string, worktreePath: string, expectedBranch: string, baseCommit: string, };
 
 export type GitWorktreeIntegrateResult = { status: string, branch: string, baseCommit: string, sourceHead: string, targetHead: string, previousTargetHead: string, commits: Array<string>, message: string, };
 
@@ -357,6 +359,10 @@ export type LifecycleTask = { command: Array<string> | null, windows: Array<stri
  */
 export type NoRequest = Record<symbol, never>;
 
+export type OpsPreviewStart = { taskId: string, adapterId: string, };
+
+export type OpsRunSession = { sessionId: string, nodeId: string, agentName: string, taskId: string, taskTitle?: string, adapterId: string, cwd: string, startedAt: string, endedAt?: string, status: string, exitCode?: number, inputTokens?: number, outputTokens?: number, resumedFromSessionId?: string, };
+
 export type OpsSchedulerClaimRequest = { projectId: string, 
 /**
  * Identifies the WebView instance that will run the task.
@@ -386,6 +392,10 @@ export type OpsSchedulerFinishRequest = { leaseId: string, ownerId: string,
 state: string, };
 
 export type OpsSchedulerHeartbeatRequest = { leaseId: string, ownerId: string, };
+
+export type OpsSchedulerPreview = { concurrencyLimit: number, claimedTaskIds: Array<string>, starts: Array<OpsPreviewStart>, waitingTaskIds: Array<string>, };
+
+export type OpsSchedulerPreviewRequest = { projectId: string, concurrencyLimit: number, adapterId: string, state: Record<string, unknown>, };
 
 export type OpsSchedulerProjectRequest = { projectId: string, };
 
@@ -478,7 +488,7 @@ limit?: number | null, };
 
 export type SessionSearchRequest = { query: string, };
 
-export type SessionSearchResultDto = { sessionId: string, nodeId: string, nodeTitle: string, adapterId: string, cwd: string, status: string, startedAt: string | null, snippet: string, };
+export type SessionSearchResultDto = { sessionId: string, nodeId: string, nodeTitle: string, adapterId: string, cwd: string, status: string, startedAt: string | null, snippet: string, matchSeq: number, matchOffset: number, matchText: string, };
 
 export type SessionTranscriptDto = { sessionId: string, text: string, chunkCount: number, };
 
@@ -496,7 +506,7 @@ limit?: number | null,
 /**
  * Decode to the text a terminal would show rather than the raw stream.
  */
-visible?: boolean, };
+visible?: boolean, fromSeq?: number | null, };
 
 export type SpawnSessionRequest = { nodeId: string | null, nodeTitle: string | null, adapterId: string | null, command: string | null, shellCommand: string | null, args: Array<string>, cwd: string | null, rows: number | null, cols: number | null, };
 
@@ -508,7 +518,7 @@ export type StructuredAgentLineEvent = { sessionId: string, nodeId: string, adap
 
 export type StructuredAgentProtocolUpdateEvent = { sessionId: string, runtimeInstanceId: string, nodeId: string, adapterId: string, seq: number, events: Array<AgentProtocolEventDto>, messages: Array<AgentChatMessageDto>, controls: Array<string>, active: boolean, };
 
-export type StructuredAgentSpawnRequest = { nodeId: string, nodeTitle: string | null, adapterId: string, intent: string, canvasId: string | null, taskId: string | null, parentSessionId: string | null, autonomyDepth: number, launchCommand: string | null, args: Array<string>, cwd: string, prompt: string, imagePaths: Array<string>, promptDelivery: string | null, protocol: string | null, provider: string | null, model: string | null, thinking: string | null, approvalPolicy: string | null, sandbox: string | null, resumeSessionId: string | null, };
+export type StructuredAgentSpawnRequest = { nodeId: string, nodeTitle: string | null, adapterId: string, intent: string, canvasId: string | null, taskId: string | null, taskTitle?: string, parentSessionId: string | null, autonomyDepth: number, launchCommand: string | null, args: Array<string>, cwd: string, prompt: string, imagePaths: Array<string>, promptDelivery: string | null, protocol: string | null, provider: string | null, model: string | null, thinking: string | null, approvalPolicy: string | null, sandbox: string | null, resumeSessionId: string | null, };
 
 export type StructuredDriverCapabilities = { cancel: boolean, interact: boolean, resume: boolean, attachedTerminal: boolean, imageInput: boolean, steer: boolean, };
 

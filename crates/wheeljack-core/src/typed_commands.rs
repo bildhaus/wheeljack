@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::dto::*;
-use crate::ops_runtime::{OpsSchedulerConfig, OpsTaskLease};
+use crate::ops_runtime::{OpsRunSession, OpsSchedulerConfig, OpsSchedulerPreview, OpsTaskLease};
 use crate::protocol::CommandError;
 use crate::terminal_runtime::{TerminalFrame, TerminalSearchResult};
 use crate::Core;
@@ -85,10 +85,12 @@ typed_commands! {
     "canvas_upsert_node" => canvas_upsert_node(CanvasUpsertNodeRequest) -> CanvasNodeDto;
     "git_diff" => git_diff(GitPathRequest) -> GitDiffDto;
     "git_status" => git_status(GitStatusRequest) -> GitStatusDto;
+    "ops_run_history" => ops_run_history(ProjectIdRequest) -> Vec<OpsRunSession>;
     "ops_scheduler_claim" => ops_scheduler_claim(OpsSchedulerClaimRequest) -> Option<OpsTaskLease>;
     "ops_scheduler_configure" => ops_scheduler_configure(OpsSchedulerConfigureRequest) -> OpsSchedulerConfig;
     "ops_scheduler_finish" => ops_scheduler_finish(OpsSchedulerFinishRequest) -> ();
     "ops_scheduler_heartbeat" => ops_scheduler_heartbeat(OpsSchedulerHeartbeatRequest) -> OpsTaskLease;
+    "ops_scheduler_preview" => ops_scheduler_preview(OpsSchedulerPreviewRequest) -> OpsSchedulerPreview;
     "ops_scheduler_recover" => ops_scheduler_recover(OpsSchedulerRecoverRequest) -> OpsTaskLease;
     "ops_scheduler_status" => ops_scheduler_status(OpsSchedulerProjectRequest) -> Option<OpsSchedulerConfig>;
     "project_get" => project_get(ProjectIdRequest) -> ProjectDto;

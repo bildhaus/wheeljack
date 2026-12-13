@@ -38,6 +38,10 @@ export function applyCoordinationEvents(
       else if ((event.status === "running" || event.status === "in_progress") && !maintenanceAgent) columnId = columnIdForRole(current, "active");
       const kind = coordinationEventKind({ ...event, callsign }, card);
       const reported = ["completed", "done"].includes(event.status);
+      // The agent log can drain after its process has exited.
+      if (card.workerCheckpoint?.nodeId === callsign && ["running", "in_progress", "failed", "disconnected"].includes(event.status)) {
+        columnId = card.columnId;
+      }
       const report = reported ? {
         status: "reported" as const,
         summary: parsedReport.summary || (visibleHandoff || event.note || "Worker completed the task.").split(/\r?\n/)[0].slice(0, 500),
@@ -56,6 +60,7 @@ export function applyCoordinationEvents(
       return appendOpsTaskEvent({
         ...card,
         columnId,
+        ...(reported && card.workerCheckpoint ? { workerCheckpoint: undefined, retryAt: undefined } : {}),
         agentStatuses,
         agentFiles,
         expectedFiles: [...new Set(Object.values(agentFiles).flat())],
@@ -63,7 +68,7 @@ export function applyCoordinationEvents(
         definitionOfDone: card.definitionOfDone?.trim() || (contractApplies ? contractProposal.definitionOfDone : ""),
         constraints: card.constraints?.trim() || (contractApplies ? contractProposal.constraints : ""),
         verificationCommand: card.verificationCommand?.trim() || (contractApplies ? contractProposal.verificationCommand : ""),
-        verificationRun: contractApplies ? undefined : card.verificationRun,
+        verificationRun: reported ? undefined : card.verificationRun,
         runProgress: parseOpsRunProgress(event.progress) ?? card.runProgress,
         approvalAttempt: undefined,
         report,
@@ -165,6 +170,16 @@ export function appendOpsTaskEvent(card: OpsCard, event: OpsTaskEvent): OpsCard 
   return { ...card, events: [...events, event].slice(-80) };
 }
 
+export function recordVerificationHistory(card: OpsCard): OpsCard {
+  const run = card.verificationRun;
+  if (!run || run.status === "running") return card;
+  return appendOpsTaskEvent(card, {
+    id: `verification:${run.sessionId}`, kind: "update", timestamp: run.endedAt ?? run.startedAt,
+    runId: run.sessionId, status: run.status,
+    message: `${run.command} — ${run.status}${run.exitCode == null ? "" : ` (exit ${run.exitCode})`}${run.snapshotId ? ` · ${run.snapshotId}` : ""}`,
+  });
+}
+
 export function applyOpsPauseRequest(
   current: OpsState,
   cardId: string,
@@ -221,6 +236,7 @@ export function applyOpsOrchestration(
         return appendOpsTaskEvent({
           ...card,
           columnId: columnIdForRole(current, "active"),
+          workerCheckpoint: undefined,
           assigneeIds: agentId ? [agentId] : card.assigneeIds,
           assignee: target || card.assignee,
           agentStatuses: agentId ? { [agentId]: "assigned" } : card.agentStatuses,
@@ -261,6 +277,8 @@ export function applyOpsOrchestration(
         return appendOpsTaskEvent({
           ...card,
           columnId: columnIdForRole(current, "queued"),
+          workerCheckpoint: undefined,
+          retryAt: undefined,
           assignee: "Unassigned",
           assigneeIds: [],
           reviewerId: undefined,
@@ -327,6 +345,11 @@ export function rollbackOptimisticOpsAgentStart(
         reviewerId: snapshot.reviewerId,
         verificationRun: snapshot.verificationRun,
         approvalAttempt: snapshot.approvalAttempt,
+        workerCheckpoint: snapshot.workerCheckpoint,
+        retryAt: snapshot.retryAt,
+        report: snapshot.report,
+        reconciliation: snapshot.reconciliation,
+        steeringDirective: snapshot.steeringDirective,
         events: events.filter((event) => event.id !== eventId),
       };
     }),

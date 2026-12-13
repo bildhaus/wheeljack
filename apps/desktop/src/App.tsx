@@ -24,6 +24,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { Textarea } from "./components/ui/textarea";
 import { applyDownloadedUpdate, callCore, closeAfterFlush, completeUiSmoke, completeUpdateHealth, connectCore, legacyWindowsUiPreferences, uiSmokeAutoClose, uiSmokeEnabled, uiSmokeUpdateMode } from "./core";
+import { loadHistoryTranscript, mergeHistoryPage, type HistoryTranscript } from "./historyTranscript";
 import { adapterReadinessLabel, canVerifyAdapter, isAdapterReady } from "./adapterReadiness";
 import { reserveAgentCallsign, resolveAgentLabel } from "./agentIdentity";
 import {
@@ -148,7 +149,12 @@ import { ProviderMark } from "./ProviderMark";
 import { DotMatrixLoader } from "./DotMatrixLoader";
 import { createDiagnosticsReport } from "./diagnostics";
 import type { UsageSessionRow } from "./usage";
-import { opsActiveFileConflicts, opsAutomaticFileConflictInstructions, opsCanCompleteWithOverride, opsCardParticipantIds, opsCurrentCardForAgent, opsDispatchableDecompositionKeys, opsFileConflictDirectiveIsCurrent, opsResolveFileConflict, opsStatusAttentionReason, opsVerificationApproval, opsVerificationContractIssues } from "./opsPresence";
+import { opsActiveFileConflicts, opsAutomaticFileConflictInstructions, opsCanCompleteWithOverride, opsCardParticipantIds, opsCurrentCardForAgent, opsDispatchableDecompositionKeys, opsFileConflictDirectiveIsCurrent, opsResolveFileConflict, opsStatusAttentionReason, opsVerificationApproval, opsVerificationContractIssues, opsVerificationPassed, needsHumanAcceptance } from "./opsPresence";
+import { useEventCallback } from "./useEventCallback";
+import { rerunBlocker, sessionLive } from "./opsRunHistory";
+import type { OpsRunSession } from "./generated/core";
+import { checkpointPrompt, holdWorkerRecovery, queueWorkerRecovery, recoveryBlocker, retryDelay } from "./opsRecovery";
+import { finishVerification, verificationIntervention, verificationKey } from "./opsVerification";
 import { addDocumentStarterTasks } from "./opsStarterTasks";
 import { taskWorktreeCleanupPrompt } from "./taskWorktrees";
 import { createStickerLensScene, StickerLensBackground, type StickerLensScene } from "./StickerLensBackground";
@@ -298,6 +304,7 @@ import {
   normalizeOpsAgentIdentities,
   opsAgentAliases,
   rollbackOptimisticOpsAgentStart,
+  recordVerificationHistory,
   type OpsAgentRole,
 } from "./opsCoordination";
 import { ProjectDocumentReviewDialog, projectDocumentName, type PendingDocumentWrite } from "./ProjectDocumentReviewDialog";
@@ -366,21 +373,6 @@ interface AgentDecompositionRequest {
   timeout: number;
   resolve: (proposal: OpsDecompositionProposal) => void;
   reject: (cause: Error) => void;
-}
-
-interface HistoryTranscript {
-  title: string;
-  sessionId: string;
-  adapterId: string;
-  cwd: string;
-  status: string;
-  text: string;
-  chunkCount: number;
-  totalChunkCount: number;
-  beforeSeq?: number;
-  hasMore: boolean;
-  loadingOlder?: boolean;
-  visible: boolean;
 }
 
 interface AgentSpawnOrigin {
@@ -538,6 +530,7 @@ export function App() {
   const [reviewEvidence, setReviewEvidence] = useState<OpsReviewEvidence>();
   const [cleanupRetryVersion, setCleanupRetryVersion] = useState(0);
   const [taskWorkspaceSweepVersion, setTaskWorkspaceSweepVersion] = useState(0);
+  const [verificationExitVersion, setVerificationExitVersion] = useState(0);
   const [reconciliationRetryVersion, setReconciliationRetryVersion] = useState(0);
   const [removeProject, setRemoveProject] = useState<Project>();
   const [customizeProject, setCustomizeProject] = useState<Project>();
@@ -602,6 +595,7 @@ export function App() {
   const coordinationPendingRef = useRef(false);
   const schedulerOwnerIdRef = useRef(crypto.randomUUID());
   const schedulerLeaseHandlerRef = useRef<(() => void) | undefined>(undefined);
+  const resumingNodeIds = useRef(new Set<string>());
   const schedulerClaimPendingRef = useRef(false);
   const schedulerFinalizedLeaseIdsRef = useRef(new Set<string>());
   const autoCloseTaskAgentIdsRef = useRef(new Set<string>());
@@ -624,6 +618,7 @@ export function App() {
   const sessionSearchVersionRef = useRef(0);
   const historyTranscriptRef = useRef<HistoryTranscript | undefined>(undefined);
   const reviewCardRef = useRef<OpsCard | undefined>(undefined);
+  const approvedChecksRef = useRef(new Set<string>());
   const reconciliationCardIdsRef = useRef(new Set<string>());
   const reconciliationQueueRef = useRef<Promise<void>>(Promise.resolve());
   const legacyRecoverySpawnPendingRef = useRef(new Set<string>());
@@ -1024,7 +1019,7 @@ export function App() {
         const delivery = envelope.payload as unknown as PromptDelivery;
         if (!delivery.sessionId || !delivery.id) return;
         setRuntimes((current) => {
-          const runtime = Object.values(current).find((candidate) => candidate.sessionId === delivery.sessionId);
+          const runtime = Object.values(current).find((candidate) => (candidate.sessionId || candidate.historySessionId) === delivery.sessionId);
           if (!runtime) return current;
           const deliveries = (runtime.promptDeliveries ?? []).filter((item) => item.id !== delivery.id);
           if (!["delivered", "canceled"].includes(delivery.state)) deliveries.push(delivery);
@@ -1093,11 +1088,11 @@ export function App() {
         }
       } else if (envelope.event === "pty:data") {
         const sessionId = stringValue(envelope.payload, "sessionId");
-        if (sessionId && historyTranscriptRef.current?.sessionId === sessionId) {
+        if (sessionId && historyTranscriptRef.current?.sessionId === sessionId && !historyTranscriptRef.current.match) {
           window.clearTimeout(verificationOutputTimerRef.current);
           verificationOutputTimerRef.current = window.setTimeout(() => {
             void callCore("session_transcript_page", { sessionId, visible: true, limit: 500 }).then((transcript) => {
-              setHistoryTranscript((current) => current?.sessionId === sessionId
+              setHistoryTranscript((current) => current?.sessionId === sessionId && !current.match
                 ? {
                     ...current,
                     text: transcript.text,
@@ -1142,6 +1137,9 @@ export function App() {
         const exitCode = numberValue(envelope.payload, "exitCode");
         const incompleteTurn = envelope.payload.incompleteTurn === true;
         const terminationReason = stringValue(envelope.payload, "terminationReason");
+        if (sessionId && opsStateRef.current.cards.some((item) => item.verificationRun?.sessionId === sessionId)) {
+          setVerificationExitVersion((version) => version + 1);
+        }
         const attachedTerminalExit = envelope.event === "pty:exit" && envelope.payload.transient === true;
         const attachedRuntime = envelope.event === "pty:exit"
           ? Object.values(currentRuntimes()).find((candidate) => candidate.terminalSessionId === sessionId)
@@ -1440,7 +1438,9 @@ export function App() {
     const nextOps = recoverOpsVerificationRuns(
       normalizedOps,
       new Set(),
-      new Set(),
+      // Report-backed runs consult session_statuses below, even outside the recent sessions list.
+      new Set(normalizedOps.cards.flatMap((card) =>
+        card.report && card.verificationRun?.status === "running" ? [card.verificationRun.sessionId] : [])),
     );
     const recoveredVerification = nextOps.cards.some((card, index) => card !== normalizedOps.cards[index]);
     const importedInitialPlan = !canonicalOps && hasMeaningfulPlanState(nextOps);
@@ -1608,12 +1608,16 @@ export function App() {
           const authoritativeSession = sessionStatuses[sessionId] ?? sessionStatuses[historySessionId];
           const savedIntent = stringValue(node.data, "intent") ?? session?.intent;
           const intent: AgentSessionIntent = savedIntent === "ask" ? "ask" : "code";
-          const promptDeliveries = structured && sessionId
-            ? await callCore<PromptDelivery[]>("session_prompt_list", { sessionId })
+          const promptDeliveries = structured && historySessionId
+            ? await callCore<PromptDelivery[]>("session_prompt_list", { sessionId: historySessionId })
             : [];
           let messages = agentMessages(node.data);
           for (const delivery of promptDeliveries) {
-            if (messages.some((item) => item.deliveryId === delivery.id)) continue;
+            const existing = messages.find((item) => item.deliveryId === delivery.id);
+            if (existing) {
+              existing.deliveryState = delivery.state;
+              continue;
+            }
             messages.push({
               id: `delivery:${delivery.id}`,
               role: "user",
@@ -2224,6 +2228,7 @@ export function App() {
           intent,
           canvasId: canvas.id,
           taskId: opsTask?.id,
+          taskTitle: opsTask?.title,
           parentSessionId: origin?.parentSessionId,
           autonomyDepth: origin?.autonomyDepth ?? 0,
           cwd: workspace.cwd,
@@ -3019,7 +3024,17 @@ export function App() {
     }
   };
 
-  const resumeAgent = async (runtime: PaneRuntime, prompt = "", displayPrompt = prompt, images: AgentImageAttachment[] = []): Promise<boolean> => {
+  const resumeAgent = async (runtime: PaneRuntime, prompt = "", displayPrompt = prompt, images: AgentImageAttachment[] = [], lease?: OpsTaskLease): Promise<boolean> => {
+    if (resumingNodeIds.current.has(runtime.nodeId)) return false;
+    resumingNodeIds.current.add(runtime.nodeId);
+    try {
+      return await reconnectAgent(runtime, prompt, displayPrompt, images, lease);
+    } finally {
+      resumingNodeIds.current.delete(runtime.nodeId);
+    }
+  };
+
+  const reconnectAgent = async (runtime: PaneRuntime, prompt: string, displayPrompt: string, images: AgentImageAttachment[], lease?: OpsTaskLease): Promise<boolean> => {
     if (!project || !canvas || !["failed", "disconnected"].includes(runtime.status)) return false;
     if (runtime.structured && runtime.capabilities?.resume === false) {
       setError(`${runtime.adapterId} does not support resumable structured sessions.`);
@@ -3056,10 +3071,27 @@ export function App() {
     let spawned: Session | undefined;
     try {
       const priorSessionId = runtime.sessionId || runtime.historySessionId;
-      const task = opsStateRef.current.cards.find((card) =>
-        card.assigneeIds.includes(runtime.nodeId) || card.reviewerId === runtime.nodeId);
+      const cards = opsStateRef.current.cards;
+      const task = cards.find((card) => card.id === (lease?.taskId ?? node.data.taskId)
+        && (card.workerCheckpoint?.nodeId === runtime.nodeId || card.assigneeIds.includes(runtime.nodeId) || card.reviewerId === runtime.nodeId))
+        ?? (!lease ? opsCurrentCardForAgent(opsStateRef.current, runtime.nodeId) : undefined);
+      const bound = cards.find((card) => card.id === node.data.taskId);
+      if (node.data.taskRole === "worker" && bound && bound.events?.some((event) =>
+        event.id.startsWith("manual:rerun:") && event.targetId === runtime.nodeId)) {
+        throw new Error("A new worker took over this task. Open its current pane in Run.");
+      }
+      if (lease && (!task?.workerCheckpoint || node.data.taskId !== task.id)) throw new Error("The checkpoint no longer belongs to this worker.");
+      if (task?.workerCheckpoint) {
+        const deliveries = lease ? await callCore<PromptDelivery[]>("session_prompt_list", { sessionId: priorSessionId }) : [];
+        const blocker = recoveryBlocker(task, runtime, deliveries);
+        if (blocker) throw new Error(blocker);
+        if (lease) {
+          const statuses = await callCore<Record<string, { status: string }>>("session_statuses", { sessionIds: [priorSessionId] });
+          if (statuses[priorSessionId]?.status === "running") throw new Error("The original agent process is still running.");
+        }
+      }
       const submittedPrompt = prompt.trim() || (task
-        ? `Resume wheeljack task ${task.id}: ${task.title}\n\nContinue from the saved task state and coordination history. Report new evidence or blockers before finishing.`
+        ? task.reviewerId === runtime.nodeId ? opsActionPrompt(task, "review") : checkpointPrompt(task, opsActionPrompt(task, "assign"))
         : "");
       const submittedDisplayPrompt = displayPrompt.trim() || submittedPrompt;
       const rolePending = Boolean(node.data.specialistRolePending && snapshot && submittedPrompt);
@@ -3077,6 +3109,12 @@ export function App() {
       const cwd = task?.taskLane
         ? (await ensureOpsTaskLane(task)).cwd
         : resolveAgentCwd(project.path, undefined, persistedCwd);
+      if (projectRef.current?.id !== project.id || canvasRef.current?.id !== canvas.id) throw new Error("The workspace changed.");
+      if (task?.workerCheckpoint) {
+        const latest = opsStateRef.current.cards.find((item) => item.id === task.id);
+        if (latest?.workerCheckpoint?.sessionId !== priorSessionId || latest.paused || latest.completedAt || latest.assigneeIds.length || latest.report
+          || latest.columnId !== columnIdForRole(opsStateRef.current, "queued")) throw new Error("The task changed before recovery.");
+      }
       spawned = runtime.structured
         ? await callCore<Session>("agent_structured_spawn", {
             req: {
@@ -3086,6 +3124,7 @@ export function App() {
               intent,
               canvasId: canvas.id,
               taskId: task?.id,
+              taskTitle: task?.title,
               parentSessionId: stringValue(node.data, "parentSessionId") || undefined,
               autonomyDepth: numberValue(node.data, "autonomyDepth") ?? 0,
               cwd,
@@ -3105,6 +3144,7 @@ export function App() {
           data: {
             ...node.data,
             sessionId: spawned.id,
+            schedulerLeaseId: lease?.id ?? null,
             cwd: spawned.cwd,
             status: submittedPrompt || images.length ? "running" : "ready",
             protocol: spawned.protocol ?? runtime.protocol,
@@ -3142,6 +3182,15 @@ export function App() {
           turnStartLine: submittedPrompt || images.length ? 0 : undefined,
         },
       }));
+      if (task && (task.workerCheckpoint || (task.assigneeIds.includes(runtime.nodeId) && !task.report && !task.completedAt && !task.paused))) {
+        await persistOpsImmediately((current) => {
+          const latest = current.cards.find((item) => item.id === task.id);
+          if (!latest || latest.report || latest.completedAt || latest.paused || latest.verificationRun?.status === "running") return current;
+          if (task.workerCheckpoint ? latest.workerCheckpoint?.sessionId !== priorSessionId : !latest.assigneeIds.includes(runtime.nodeId)) return current;
+          const saved = { ...current, cards: current.cards.map((item) => item === latest ? recordVerificationHistory(item) : item) };
+          return applyOpsOrchestration(saved, task.id, "resume", runtime.nodeId, node.title);
+        });
+      }
       if (runtime.structured) {
         const resumedSessionId = spawned.id;
         try {
@@ -3164,6 +3213,7 @@ export function App() {
           statusSummary: message(cause),
         },
       }));
+      if (lease) throw cause;
       setError(`Could not resume ${node.title}: ${message(cause)}`);
       return false;
     } finally {
@@ -3461,8 +3511,7 @@ export function App() {
   };
 
   const openHistorySession = async (item: Session | SessionSearchResult) => {
-    const sessionId = "sessionId" in item ? item.sessionId : item.id;
-    if (isLiveSessionStatus(item.status)) {
+    if ("id" in item && isLiveSessionStatus(item.status)) {
       const owner = projectForSession(item);
       if (owner) await navigateProject(owner, "terminal", item.nodeId);
       else setSurface("terminal");
@@ -3471,59 +3520,35 @@ export function App() {
       return;
     }
     try {
-      const transcript = await callCore("session_transcript_page", {
-        sessionId,
-        visible: item.adapterId === "generic-shell",
-        limit: 500,
-      });
+      const transcript = await loadHistoryTranscript(item);
       setUtilityPanelOpen(false);
-      setHistoryTranscript({
-        title: resolveAgentLabel(item.nodeTitle),
-        sessionId,
-        adapterId: item.adapterId,
-        cwd: item.cwd,
-        status: item.status,
-        text: transcript.text,
-        chunkCount: transcript.chunkCount,
-        totalChunkCount: transcript.totalChunkCount,
-        beforeSeq: transcript.startSeq ?? undefined,
-        hasMore: transcript.hasMore,
-        visible: item.adapterId === "generic-shell",
-      });
+      setHistoryTranscript(transcript);
     } catch (cause) {
       setError(`Transcript unavailable: ${message(cause)}`);
     }
   };
 
-  const loadOlderHistoryTranscript = async () => {
+  const loadHistoryPage = async (direction: "earlier" | "later") => {
     const current = historyTranscriptRef.current;
-    if (!current?.hasMore || current.loadingOlder || current.beforeSeq === undefined) return;
-    setHistoryTranscript((value) => value?.sessionId === current.sessionId
-      ? { ...value, loadingOlder: true }
-      : value);
+    if (!current || current.loading) return;
+    const earlier = direction === "earlier";
+    if (earlier ? !current.hasMore || current.beforeSeq === undefined : current.nextSeq === undefined) return;
+    setHistoryTranscript({ ...current, loading: direction });
     try {
       const page = await callCore("session_transcript_page", {
         sessionId: current.sessionId,
-        beforeSeq: current.beforeSeq,
+        ...(earlier ? { beforeSeq: current.beforeSeq } : { fromSeq: current.nextSeq }),
         visible: current.visible,
         limit: 500,
       });
-      setHistoryTranscript((value) => value?.sessionId === current.sessionId
-        ? {
-            ...value,
-            text: `${page.text}${value.text}`,
-            chunkCount: value.chunkCount + page.chunkCount,
-            totalChunkCount: page.totalChunkCount,
-            beforeSeq: page.startSeq ?? undefined,
-            hasMore: page.hasMore,
-            loadingOlder: false,
-          }
+      setHistoryTranscript((value) => value?.sessionId === current.sessionId && value.loading === direction
+        ? mergeHistoryPage(value, page)
         : value);
     } catch (cause) {
       setHistoryTranscript((value) => value?.sessionId === current.sessionId
-        ? { ...value, loadingOlder: false }
+        ? { ...value, loading: undefined }
         : value);
-      setError(`Earlier transcript unavailable: ${message(cause)}`);
+      setError(`Transcript unavailable: ${message(cause)}`);
     }
   };
 
@@ -3559,6 +3584,11 @@ export function App() {
       if (owner) await navigateProject(owner, "terminal", target.nodeId);
       else setSurface("terminal");
       setFocusedPaneId(target.nodeId);
+      if (item.sources.includes("queue")) {
+        setZoomedPaneId((current) => current ? target.nodeId : null);
+        setChatViews((current) => new Set(current).add(target.nodeId));
+        window.requestAnimationFrame(() => focusedPaneElement(target.nodeId)?.querySelector<HTMLElement>(".chat-prompt-queue")?.focus());
+      }
     } else {
       const card = opsStateRef.current.cards.find((candidate) => candidate.id === target.cardId);
       if (!card) return;
@@ -4262,7 +4292,7 @@ export function App() {
       const columnRole = opsState.columns.find((column) => column.id === card?.columnId)?.role;
       const reconciliationPending = Boolean(
         card?.report
-        && card.reviewPolicy !== "human"
+        && !needsHumanAcceptance(card)
         && !["integrated", "needs_human"].includes(card.reconciliation?.status ?? "queued"),
       );
       const steeringBlocksClose = card?.steeringDirective
@@ -4512,7 +4542,7 @@ export function App() {
 
   const updateOpsTask = (
     card: OpsCard,
-    change: Partial<Pick<OpsCard, "title" | "detail" | "definitionOfDone" | "constraints" | "verificationCommand" | "reviewPolicy">>,
+    change: Partial<Pick<OpsCard, "title" | "detail" | "definitionOfDone" | "constraints" | "verificationCommand" | "reviewPolicy" | "workerAdapterId">>,
   ) => {
     const invalidatesVerification = (
       ("definitionOfDone" in change && change.definitionOfDone !== card.definitionOfDone)
@@ -5038,7 +5068,7 @@ export function App() {
     if (action === "complete") {
       const currentCard = opsStateRef.current.cards.find((candidate) => candidate.id === card.id);
       if (!currentCard || !opsCanCompleteWithOverride(currentCard)) {
-        throw new Error("Isolated task worktrees must pass verification and be approved from review.");
+        throw new Error("Run the required verification from task review before completing this task.");
       }
       changeOps((current) => applyOpsOrchestration(current, currentCard.id, action));
       return;
@@ -5259,8 +5289,10 @@ export function App() {
     adapterIdOverride?: string,
     preserveTaskState = false,
   ): Promise<boolean> => {
-    const suggestion = role === "reviewer" ? card.reviewerSpecialist : card.workerSpecialist;
-    const launchAdapterId = suggestion?.adapterId ?? adapterIdOverride ?? selectedAdapterId;
+    const pinned = role === "worker" ? card.workerAdapterId : undefined;
+    const suggestion = role === "reviewer" ? card.reviewerSpecialist : pinned && card.workerSpecialist
+      ? { ...card.workerSpecialist, adapterId: pinned } : card.workerSpecialist;
+    const launchAdapterId = pinned ?? suggestion?.adapterId ?? adapterIdOverride ?? selectedAdapterId;
     const suggestedProfile = agentProfiles.find((candidate) => candidate.adapterId === launchAdapterId)
       ?? defaultAgentProfiles().find((candidate) => candidate.adapterId === launchAdapterId);
     const suggestedSnapshot = suggestion && suggestedProfile
@@ -5309,6 +5341,7 @@ export function App() {
       let snapshot = suggestedSnapshot;
       let fallbackReason = "";
       if (readiness.label !== "Ready") {
+        if (pinned) return false;
         const fallbackId = adapterIdOverride ?? selectedAdapterId;
         const fallbackProfile = agentProfiles.find((candidate) => candidate.adapterId === fallbackId)
           ?? defaultAgentProfiles().find((candidate) => candidate.adapterId === fallbackId);
@@ -5457,7 +5490,7 @@ export function App() {
     try {
       const updated = await callCore<PromptDelivery>("session_prompt_edit", {
         deliveryId: delivery.id,
-        sessionId: runtime.sessionId,
+        sessionId: delivery.sessionId,
         nodeId: runtime.nodeId,
         adapterId: runtime.adapterId,
         prompt: submittedPrompt.trim(),
@@ -5751,14 +5784,149 @@ export function App() {
   );
   const agentCreatorChecking = selectedAdapter?.probe?.verificationStatus === "verifying";
 
+  const runVerification = async (card: OpsCard, remember: boolean) => {
+    const active = projectRef.current;
+    const command = card.verificationCommand;
+    if (!active || !card.report || !command?.trim() || card.verificationRun?.status === "running") return;
+    const stillCurrent = () => {
+      const latest = opsStateRef.current.cards.find((item) => item.id === card.id);
+      return projectRef.current?.id === active.id && projectRef.current.path === active.path
+        && latest?.report?.reportedAt === card.report?.reportedAt && latest?.verificationCommand === command
+        && latest.verificationRun?.sessionId === card.verificationRun?.sessionId
+        && latest.taskLane?.worktreePath === card.taskLane?.worktreePath
+        && latest.taskLane?.cwd === card.taskLane?.cwd && latest.taskLane?.branch === card.taskLane?.branch
+        && latest.taskLane?.baseCommit === card.taskLane?.baseCommit && !latest.taskLane?.closedAt;
+    };
+    if (!stillCurrent()) throw new Error("Task changed. Review the latest command before running it.");
+    const cwd = card.taskLane ? (await ensureOpsTaskLane(card)).cwd : active.path;
+    const before = card.taskLane ? await fetchOpsTaskReview(card) : undefined;
+    if (!stillCurrent()) throw new Error("Task changed before verification started.");
+    const session = await callCore<Session>("pty_spawn", {
+      req: { nodeId: `ops-verification-${card.id}`, nodeTitle: `Verify · ${card.title}`,
+        adapterId: "generic-shell", shellCommand: command, cwd, rows: 24, cols: 100 },
+    });
+    try {
+      if (!stillCurrent() || !workspacePathsEqual(session.cwd, cwd)) throw new Error("Verification workspace changed.");
+      await persistOpsImmediately((current) => ({
+        ...current,
+        cards: current.cards.map((item) => item.id !== card.id ? item : {
+          ...item,
+          verificationRun: {
+            status: "running", command, sessionId: session.id, startedAt: session.startedAt ?? new Date().toISOString(),
+            worktreePath: card.taskLane?.worktreePath ?? "", baseCommit: card.taskLane?.baseCommit ?? "",
+            cwd, snapshotId: before?.snapshotId,
+          },
+          reconciliation: { status: "queued", attempts: item.reconciliation?.attempts ?? 0,
+            message: "Running local verification…", updatedAt: new Date().toISOString() },
+        }),
+      }));
+      if (remember) approvedChecksRef.current.add(verificationKey(active, command));
+    } catch (cause) {
+      await callCore("pty_kill", { sessionId: session.id }).catch(() => undefined);
+      throw cause;
+    }
+  };
+
+  const stopVerification = async (card: OpsCard) => {
+    const run = card.verificationRun;
+    if (run?.status !== "running") return;
+    const current = opsStateRef.current.cards.find((item) => item.id === card.id);
+    if (current?.verificationRun?.sessionId !== run.sessionId || current.verificationRun.status !== "running") return;
+    // Invalidate the run before killing the PTY so a racing exit cannot approve this task.
+    const saved = persistOpsImmediately((state) => ({
+      ...state,
+      cards: state.cards.map((item) => item.id === card.id
+        ? verificationIntervention(recordVerificationHistory({
+            ...item,
+            verificationRun: { ...run, status: "canceled", endedAt: new Date().toISOString(), message: "Verification canceled." },
+          }), "Verification canceled. Run the command again.")
+        : item),
+    }));
+    await Promise.all([saved, callCore("pty_kill", { sessionId: run.sessionId })]);
+  };
+
+  // Query durable exit codes both on spawn and on exit. A short check can exit before spawn resolves.
+  const checkingIds = opsState.cards.flatMap((card) =>
+    card.report && card.verificationRun?.status === "running" ? [card.verificationRun.sessionId] : []).join(",");
+  const refreshChecks = useEventCallback(async (isCanceled: () => boolean) => {
+    if (!project) return;
+    const sessionIds = checkingIds.split(",");
+    const statuses = await callCore<Record<string, { status: string; exitCode?: number }>>("session_statuses", {
+      sessionIds,
+    });
+    if (isCanceled()) return;
+    for (const card of opsStateRef.current.cards) {
+      const run = card.verificationRun;
+      if (run?.status !== "running" || !sessionIds.includes(run.sessionId)) continue;
+      const status = statuses[run.sessionId];
+      if (status && isActiveSessionStatus(status.status)) continue;
+      let evidence: GitWorktreeReview | undefined;
+      let failure: string | undefined;
+      if (status?.status === "completed" && status.exitCode === 0 && card.taskLane) {
+        try {
+          evidence = await fetchOpsTaskReview(card);
+        } catch (cause) {
+          failure = message(cause);
+        }
+      } else if (!status || status.status !== "completed" && (status.status !== "failed" || status.exitCode === 0)) {
+        failure = "Verification was interrupted. Run the command again.";
+      }
+      if (isCanceled() || projectRef.current?.id !== project.id) return;
+      if (evidence && reviewCardRef.current?.id === card.id) showTaskReviewEvidence(card, evidence);
+      await persistOpsImmediately((current) => ({
+        ...current,
+        cards: current.cards.map((item) => item.id === card.id
+          ? finishVerification(item, run.sessionId, status?.exitCode ?? undefined, evidence?.snapshotId, failure)
+          : item),
+      }));
+    }
+  });
+  useEffect(() => {
+    if (!checkingIds || !project?.id || project.id !== canvas?.projectId) return;
+    let canceled = false;
+    void refreshChecks(() => canceled).catch((cause) => {
+      if (!canceled) setError(`Could not read verification status: ${message(cause)}`);
+    });
+    return () => { canceled = true; };
+  }, [checkingIds, verificationExitVersion, project?.id, canvas?.projectId, refreshChecks, setError]);
+
   const reconcileReportedTask = async (reportedCard: OpsCard) => {
     const activeProject = projectRef.current;
     const card = opsStateRef.current.cards.find((candidate) => candidate.id === reportedCard.id);
-    if (!activeProject || !card?.report || card.reviewPolicy === "human") return;
+    if (!activeProject || !card?.report || needsHumanAcceptance(card) || card.verificationRun?.status === "running"
+      || card.report.reportedAt !== reportedCard.report?.reportedAt
+      || !["queued", "retrying"].includes(card.reconciliation?.status ?? "")) return;
     const projectId = activeProject.id;
     const assertActiveProject = () => {
       if (projectRef.current?.id !== projectId) throw new Error("Reconciliation changed projects before it finished; the durable task will recover on its next activation.");
     };
+    const hold = async (detail: string) => {
+      assertActiveProject();
+      await persistOpsImmediately((current) => ({
+        ...current,
+        cards: current.cards.map((item) => item.id === card.id && item.report?.reportedAt === card.report?.reportedAt
+          ? verificationIntervention(item, detail) : item),
+      }));
+    };
+    // Only the recovery event itself may confirm an already-integrated orphan.
+    const recoveredLegacy = card.taskLane && card.events?.at(-1)?.id.startsWith("automatic:legacy-recovery-complete:");
+    const run = card.verificationRun;
+    if (!recoveredLegacy && (!opsVerificationPassed(card, run?.snapshotId)
+      || (!card.taskLane && run && !workspacePathsEqual(run.cwd, activeProject.path)))) {
+      const command = card.verificationCommand;
+      if (!run && command?.trim() && approvedChecksRef.current.has(verificationKey(activeProject, command))) {
+        try {
+          await runVerification(card, false);
+        } catch (cause) {
+          await hold(`Could not start verification: ${message(cause)}`);
+        }
+      } else {
+        await hold(!command?.trim() ? "No verification command. Review the task contract."
+          : run ? "Verification is missing, stale or unsuccessful. Run it again."
+          : "Review and run the verification command before integration.");
+      }
+      return;
+    }
     const attempts = (card.reconciliation?.attempts ?? 0) + 1;
     const runningAt = new Date().toISOString();
     await persistOpsImmediately((current) => ({
@@ -5767,9 +5935,19 @@ export function App() {
         ? { ...candidate, reconciliation: { status: "running", attempts, message: "Integrating worker evidence…", updatedAt: runningAt } }
         : candidate),
     }));
+    assertActiveProject();
+    const latest = opsStateRef.current.cards.find((item) => item.id === card.id);
+    if (latest?.reconciliation?.status !== "running" || latest.report?.reportedAt !== card.report.reportedAt) return;
+    if (!recoveredLegacy && (latest.verificationRun?.sessionId !== run?.sessionId || !opsVerificationPassed(latest, run?.snapshotId))) {
+      await hold("The task changed. Verify the latest contract before integration.");
+      return;
+    }
     const complete = async (messageText: string, sourceHead?: string, targetHead?: string) => {
       assertActiveProject();
       await persistOpsImmediately((current) => {
+        const task = current.cards.find((item) => item.id === card.id);
+        if (task?.reconciliation?.status !== "running" || task.report?.reportedAt !== card.report?.reportedAt
+          || task.verificationRun?.sessionId !== run?.sessionId) return current;
         const approved = applyOpsOrchestration(current, card.id, "approve");
         const timestamp = new Date().toISOString();
         return {
@@ -5791,7 +5969,7 @@ export function App() {
       });
     };
     if (!card.taskLane) {
-      await complete("Shared-checkout worker evidence was accepted without an additional verification agent.");
+      await complete("Local verification passed in the shared checkout.");
       return;
     }
     if (card.taskLane.closedAt) {
@@ -5806,12 +5984,18 @@ export function App() {
     }
     const result = await callCore<GitWorktreeIntegrate>("git_worktree_integrate", {
       req: {
+        expectedSnapshotId: recoveredLegacy ? "" : run?.snapshotId,
         projectPath: activeProject.path,
         worktreePath: card.taskLane.worktreePath,
         expectedBranch: card.taskLane.branch,
         baseCommit: card.taskLane.baseCommit,
       },
     });
+    if (result.status === "verification_stale") {
+      await hold(result.message);
+      if (reviewCardRef.current?.id === card.id) inspectOpsTask(card);
+      return;
+    }
     if (result.status === "integrated" || result.status === "empty") {
       await complete(result.message, result.sourceHead, result.targetHead);
       return;
@@ -5988,10 +6172,12 @@ export function App() {
 
   useEffect(() => {
     const reviewColumnIds = new Set(opsState.columns.filter((column) => column.role === "review").map((column) => column.id));
+    if (safeStartupActive || !project || canvas?.projectId !== project.id) return;
     const now = Date.now();
     const candidate = opsState.cards.find((card) =>
       reviewColumnIds.has(card.columnId)
-      && card.reviewPolicy !== "human"
+      && card.verificationRun?.status !== "running"
+      && !needsHumanAcceptance(card)
       && Boolean(card.report)
       && (card.reconciliation?.status === "queued"
         || (card.reconciliation?.status === "retrying"
@@ -6003,7 +6189,8 @@ export function App() {
     const projectId = projectRef.current?.id;
     if (!projectId) return;
     reconciliationCardIdsRef.current.add(candidate.id);
-    const queued = reconciliationQueueRef.current.catch(() => undefined).then(() => reconcileReportedTask(candidate));
+    const queued = reconciliationQueueRef.current.catch(() => undefined).then(() =>
+      projectRef.current?.id === projectId ? reconcileReportedTask(candidate) : undefined);
     reconciliationQueueRef.current = queued;
     void queued.catch((cause) => {
       if (projectRef.current?.id !== projectId) return;
@@ -6016,10 +6203,17 @@ export function App() {
           : card),
       })).catch(() => undefined);
       setError(`Reconciliation for “${candidate.title}” will retry automatically: ${detail}`);
-    }).finally(() => reconciliationCardIdsRef.current.delete(candidate.id));
+    }).finally(() => {
+      reconciliationCardIdsRef.current.delete(candidate.id);
+      // A short check may already have queued its result while the launch was being saved.
+      if (opsStateRef.current.cards.some((item) => item.id === candidate.id
+        && item.reconciliation?.status === "queued" && item.verificationRun?.status === "passed")) {
+        setReconciliationRetryVersion((version) => version + 1);
+      }
+    });
     // Durable card state selects reconciliation work; refs serialize native Git mutations.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opsState.cards, opsState.columns, reconciliationRetryVersion]);
+  }, [opsState.cards, opsState.columns, reconciliationRetryVersion, safeStartupActive, project?.id, canvas?.projectId]);
 
   useEffect(() => {
     const retryAt = opsState.cards
@@ -6106,7 +6300,6 @@ export function App() {
     return opsActiveFileConflicts(state).some((conflict) => conflict.cardIds.includes(card.id));
   };
 
-  // Agents verify their own work; reconciliation consumes their persisted report.
   const inspectOpsTask = (card: OpsCard) => {
     const currentCard = opsStateRef.current.cards.find((candidate) => candidate.id === card.id) ?? card;
     reviewCardRef.current = currentCard;
@@ -6158,6 +6351,26 @@ export function App() {
     if (!approved) return;
     const currentCard = opsStateRef.current.cards.find((candidate) => candidate.id === reviewCard.id);
     if (currentCard?.report) {
+      if (currentCard.verificationRun?.status === "running") return;
+      if (currentCard.report.reportedAt !== reviewCard.report?.reportedAt
+        || currentCard.verificationCommand !== reviewCard.verificationCommand
+        || currentCard.verificationRun?.sessionId !== reviewCard.verificationRun?.sessionId) {
+        inspectOpsTask(currentCard);
+        return;
+      }
+      if (!currentCard.taskLane && !currentCard.verificationCommand?.trim()) {
+        await persistOpsImmediately((current) => {
+          const accepted = applyOpsOrchestration(current, currentCard.id, "complete");
+          return { ...accepted, cards: accepted.cards.map((item) => item.id === currentCard.id
+            ? { ...item, reconciliation: undefined } : item) };
+        });
+        setReviewCard(undefined);
+        return;
+      }
+      if (currentCard.reviewPolicy === "human" && !opsVerificationPassed(currentCard, reviewEvidence?.snapshotId)) {
+        setReviewEvidenceMessage("Run verification on the current task before accepting it.");
+        return;
+      }
       const timestamp = new Date().toISOString();
       const acceptedHumanPolicy = currentCard.reviewPolicy === "human";
       await persistOpsImmediately((current) => ({
@@ -6165,7 +6378,8 @@ export function App() {
         cards: current.cards.map((card) => card.id === currentCard.id
           ? appendOpsTaskEvent({
               ...card,
-              reviewPolicy: acceptedHumanPolicy ? "either" : card.reviewPolicy,
+              verificationRun: acceptedHumanPolicy && card.verificationRun
+                ? { ...card.verificationRun, humanAcceptedAt: timestamp } : card.verificationRun,
               reconciliation: {
                 status: "queued",
                 attempts: card.reconciliation?.attempts ?? 0,
@@ -6296,10 +6510,57 @@ export function App() {
   }), [activity, nodeById, opsState, runtimes]);
   const readyCodingAdapters = adapters.filter((adapter) =>
     adapter.id !== "generic-shell" && isAdapterReady(adapter, adapterArgsById[adapter.id] ?? []));
+  const rerunFailedTask = async (previous: OpsRunSession, adapterId: string) => {
+    if (!project || !canvas || !readyCodingAdapters.some((adapter) => adapter.id === adapterId)) {
+      throw new Error("Choose a ready coding agent.");
+    }
+    if (resumingNodeIds.current.has(previous.nodeId)) throw new Error("The worker is already reconnecting.");
+    resumingNodeIds.current.add(previous.nodeId);
+    try {
+      const [history, pending, scheduler] = await Promise.all([
+        callCore("ops_run_history", { projectId: project.id }),
+        callCore<PromptDelivery[]>("session_prompt_list", { sessionId: previous.sessionId }),
+        callCore("ops_scheduler_status", { projectId: project.id }),
+      ]);
+      const attempts = history.filter((item) => item.taskId === previous.taskId);
+      const latest = attempts.at(-1);
+      const state = opsStateRef.current;
+      const card = state.cards.find((item) => item.id === previous.taskId);
+      if (projectRef.current?.id !== project.id || canvasRef.current?.id !== canvas.id || !card
+        || latest?.sessionId !== previous.sessionId || attempts.some(sessionLive)
+        || card.columnId === columnIdForRole(state, "done") || !workspacePathsEqual(card.taskLane?.cwd ?? project.path, latest.cwd)) {
+        throw new Error("The task, session or workspace changed. Refresh run history.");
+      }
+      if (pending.length) throw new Error("Resolve the pending prompt queue before rerunning.");
+      const blocker = rerunBlocker(card, latest, Object.values(currentRuntimes()),
+        autonomousPickup || schedulerClaimPendingRef.current || Boolean(scheduler?.enabled && !scheduler.paused));
+      if (blocker) throw new Error(blocker);
+      const prompt = checkpointPrompt(card, opsActionPrompt(card, "assign"));
+      if (!await spawnAgent(prompt, card, prompt, "worker", undefined, adapterId)) {
+        throw new Error("The rerun could not start. Check the agent and task worktree.");
+      }
+      if (projectRef.current?.id !== project.id) return;
+      const timestamp = new Date().toISOString();
+      await persistOpsImmediately((current) => ({
+        ...current,
+        cards: current.cards.map((item) => item.id === card.id ? appendOpsTaskEvent(item, {
+          id: `manual:rerun:${previous.sessionId}`, timestamp, kind: "handoff", targetId: previous.nodeId,
+          message: `Rerun with ${adapterId} after ${previous.agentName}`,
+        }) : item),
+      }));
+    } finally {
+      resumingNodeIds.current.delete(previous.nodeId);
+    }
+  };
   const saveSchedulerConfig = async (enabled: boolean, paused: boolean, concurrencyLimit: number) => {
     const activeProject = projectRef.current;
     const activeCanvas = canvasRef.current;
     if (!activeProject || !activeCanvas) return;
+    if (enabled && !paused && opsBaseByProjectRef.current.get(activeProject.id) !== opsStateRef.current) {
+      // Commit preview edits before the scheduler can claim against an older board.
+      await persistOpsImmediately((current) => current);
+      if (canvasRef.current?.id !== activeCanvas.id) return;
+    }
     const config = await callCore("ops_scheduler_configure", {
       projectId: activeProject.id,
       canvasId: activeCanvas.id,
@@ -6336,10 +6597,7 @@ export function App() {
       const card = current.cards.find((candidate) => candidate.id === cardId);
       if (!card) return current;
       const attempts = (card.attemptCount ?? 0) + 1;
-      const retryDelay = attempts < 5
-        ? Math.min(30_000, 1_000 * 2 ** Math.max(0, attempts - 1))
-        : 5 * 60_000;
-      const retryAt = new Date(Date.now() + retryDelay).toISOString();
+      const retryAt = new Date(Date.now() + retryDelay(attempts)).toISOString();
       const released = applyOpsOrchestration(current, cardId, "release");
       return {
         ...released,
@@ -6373,6 +6631,7 @@ export function App() {
     if (!activeProject || !autonomousPickup || schedulerClaimPendingRef.current) return;
     schedulerClaimPendingRef.current = true;
     let lease: OpsTaskLease | null = null;
+    let recovery = false;
     let started = false;
     try {
       lease = await callCore("ops_scheduler_claim", {
@@ -6404,7 +6663,16 @@ export function App() {
         lease = null;
         return;
       }
-      started = await startAgentForOpsTask(card, opsActionPrompt(card, "assign"), "worker", lease.id, lease.adapterId ?? undefined);
+      if (card.workerCheckpoint) {
+        recovery = true;
+        const runtime = currentRuntimes()[card.workerCheckpoint.nodeId];
+        const blocker = recoveryBlocker(card, runtime, []);
+        if (blocker) throw new Error(blocker);
+        started = await resumeAgent(runtime, "", "", [], lease);
+        if (!started) throw new Error("The original worker could not reconnect. Check adapter readiness and resume from Run.");
+      } else {
+        started = await startAgentForOpsTask(card, opsActionPrompt(card, "assign"), "worker", lease.id, lease.adapterId ?? undefined);
+      }
       if (!started) throw new Error("The scheduled task could not start with the configured adapter.");
       await callCore("ops_scheduler_heartbeat", {
         leaseId: lease.id,
@@ -6412,6 +6680,10 @@ export function App() {
       });
     } catch (cause) {
       const detail = message(cause);
+      if (started) {
+        setError(`Worker started but its scheduler heartbeat failed: ${detail}`);
+        return;
+      }
       if (lease) {
         await callCore("ops_scheduler_finish", {
           leaseId: lease.id,
@@ -6419,6 +6691,14 @@ export function App() {
           state: "released",
         }).catch(() => undefined);
         schedulerFinalizedLeaseIdsRef.current.add(lease.id);
+        if (projectRef.current?.id !== activeProject.id) return;
+        if (recovery) {
+          const taskId = lease.taskId;
+          setError(`Worker recovery needs attention: ${detail}`);
+          await persistOpsImmediately((current) => holdWorkerRecovery(current, taskId, detail))
+            .catch((failure) => setError(`Could not save the recovery hold: ${message(failure)}`));
+          return;
+        }
         await scheduleAutonomousTaskRetry(lease.taskId, detail).catch(() => undefined);
       }
       setError(`A task could not start and will recover independently: ${detail}`);
@@ -6464,20 +6744,26 @@ export function App() {
       const leaseId = stringValue(node.data, "schedulerLeaseId");
       const runtime = runtimes[node.id];
       if (!leaseId || !runtime || !["failed", "canceled", "disconnected"].includes(runtime.status)) continue;
-      if (schedulerFinalizedLeaseIdsRef.current.has(leaseId)) continue;
+      const taskId = stringValue(node.data, "taskId");
+      const task = opsStateRef.current.cards.find((card) => card.id === taskId);
+      if (schedulerFinalizedLeaseIdsRef.current.has(leaseId) || task?.workerCheckpoint?.nodeId === node.id
+        || task?.events?.some((event) => event.id === `scheduler:hold:${runtime.sessionId || runtime.historySessionId}`)) continue;
       schedulerFinalizedLeaseIdsRef.current.add(leaseId);
       void (async () => {
         try {
           await callCore("ops_scheduler_recover", { leaseId, state: "failed" });
-          await scheduleAutonomousTaskRetry(stringValue(node.data, "taskId"), `${node.title} ${runtime.status}.`);
-          setError(`${node.title} ${runtime.status}; its task will recover independently.`);
+          if (!taskId || canvasRef.current?.id !== node.canvasId) return;
+          const latest = currentRuntimes()[node.id];
+          if (runtime.status === "canceled" || !latest || !["failed", "disconnected"].includes(latest.status)
+            || (runtime.sessionId || runtime.historySessionId) !== (latest.sessionId || latest.historySessionId)) return;
+          const detail = `${node.title} ${runtime.status}.`;
+          await persistOpsImmediately((current) => queueWorkerRecovery(current, taskId, runtime, detail));
         } catch (cause) {
           schedulerFinalizedLeaseIdsRef.current.delete(leaseId);
           setError(`Could not finalize the failed autonomous task: ${message(cause)}`);
         }
       })();
     }
-  // scheduleAutonomousTaskRetry is intentionally recreated with the latest durable state.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodes, runtimes, setError]);
   const onboardingActive = onboardingVersion === 0;
@@ -7583,6 +7869,21 @@ export function App() {
               onGenerateTasks={generateAgentTaskCards}
               taskAgentAvailable={selectedAdapterReady || Object.values(runtimes).some((runtime) => runtime.structured && runtime.adapterId === selectedAdapterId && Boolean(runtime.sessionId) && ["ready", "completed"].includes(runtime.status))}
               taskAgentName={selectedAdapter?.displayName ?? "default agent"}
+              runActions={{
+                usageVersion: usageRefreshVersion,
+                onSession: (item) => void openHistorySession({
+                  id: item.sessionId, nodeId: item.nodeId, nodeTitle: item.agentName, adapterId: item.adapterId,
+                  cwd: item.cwd, status: item.status, startedAt: item.startedAt,
+                }),
+                onRerun: rerunFailedTask,
+              }}
+              previewContext={project && {
+                projectId: project.id,
+                adapterId: selectedAdapterId,
+                adapters: Object.fromEntries(adapters.map((adapter) => [adapter.id, {
+                  name: adapter.displayName, ready: isAdapterReady(adapter, adapterArgsById[adapter.id] ?? []),
+                }])),
+              }}
               onUpdate={updateOpsTask}
               onDelete={deleteOpsTask}
               onArchiveDone={archiveDoneOpsTasks}
@@ -7728,7 +8029,7 @@ export function App() {
           onQueryRuntime={(runtime) => void queryAgentStatus(runtime)}
           onResumeRuntime={(runtime) => void resumeAgent(runtime)}
           onReviewTranscript={(runtime) => void reviewTranscript(runtime)}
-          onRespondRuntime={(runtime, approved) => void respondToAgent(runtime, approved)}
+          onRespondRuntime={respondToAgent}
           onAcknowledgeAttention={(item) => {
             void Promise.all(item.activityIds.flatMap((eventId) => {
               const event = activity.find((candidate) => candidate.id === eventId);
@@ -7782,10 +8083,11 @@ export function App() {
       />
       <TranscriptDrawerSurface
         transcript={historyTranscript}
-        onLoadOlder={() => void loadOlderHistoryTranscript()}
+        onLoadPage={(direction) => void loadHistoryPage(direction)}
         onClose={() => setHistoryTranscript(undefined)}
       />
       <ReviewDrawerSurface
+        key={reviewCard?.id}
         reviewCard={reviewCard}
         reviewEvidenceReady={reviewEvidenceReady}
         reviewEvidenceMessage={reviewEvidenceMessage}
@@ -7793,6 +8095,18 @@ export function App() {
         onClose={() => {
           setReviewCard(undefined);
           setReviewEvidence(undefined);
+        }}
+        projectPath={project?.path}
+        onRunVerification={runVerification}
+        onCancelVerification={stopVerification}
+        onViewVerificationOutput={async (card) => {
+          const run = card.verificationRun;
+          if (!run) return;
+          const transcript = await loadHistoryTranscript({
+            id: run.sessionId, nodeId: `ops-verification-${card.id}`, nodeTitle: `Verify · ${card.title}`,
+            cwd: run.cwd, adapterId: "generic-shell", startedAt: run.startedAt, status: run.status,
+          });
+          setHistoryTranscript(transcript);
         }}
         onReviewAction={reviewOpsTask}
         onRequestChanges={requestReviewChanges}

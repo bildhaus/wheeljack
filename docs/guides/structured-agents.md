@@ -45,6 +45,10 @@ When an agent asks a question or requests approval, wheeljack presents an action
 card with explicit choices. The request remains pending until you answer, deny,
 cancel, or the underlying session ends.
 
+You can answer questions and choose suggested replies directly in **Inbox**.
+When another task has a hard dependency on this one, Inbox lists the waiting
+task so you can prioritize the decision.
+
 ## Composer and attachments
 
 Draft text, imported image attachments, scroll position, and follow state are
@@ -63,6 +67,10 @@ can be edited or canceled; failed prompts can be retried. If wheeljack stops
 after a provider may have received a prompt but before delivery was recorded,
 the prompt is marked **indeterminate** and is never replayed automatically.
 Choose Retry only after checking the conversation for a duplicate.
+
+If a send fails, stalls, or remains unconfirmed, choose **Review queue** in
+Inbox to open the affected pane. For an unconfirmed send, choose **Don't
+resend** if the agent already received the message.
 
 Queued edits preserve the prompt's images and launch policy and replace the
 same durable delivery record. Canceled and indeterminate prompts remain visibly

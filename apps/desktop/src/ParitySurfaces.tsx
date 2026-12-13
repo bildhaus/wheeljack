@@ -5,6 +5,7 @@ import { Badge } from "./components/ui/badge";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./components/ui/alert-dialog";
 import { Button } from "./components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader } from "./components/ui/card";
+import { Checkbox } from "./components/ui/checkbox";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "./components/ui/context-menu";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./components/ui/dropdown-menu";
 import { Input } from "./components/ui/input";
@@ -19,18 +20,19 @@ import { ColorPickerPopover } from "./ColorPickerPopover";
 import { ActionCard, type ActionCardAction } from "./ActionCard";
 import { AgentAvatar } from "./AgentAvatar";
 import { RunStateBadge } from "./RunStateBadge";
+import type { HistoryTranscript } from "./historyTranscript";
 import { sessionBelongsToProject } from "./projectSessions";
 import { resolveAgentLabel } from "./agentIdentity";
 import { resolveRunState } from "./runState";
 import { DotMatrixLoader } from "./DotMatrixLoader";
-import { opsCardParticipantIds } from "./opsPresence";
+import { opsCardParticipantIds, opsVerificationPassed, opsVerificationStaleReason, needsHumanAcceptance } from "./opsPresence";
 import { adapterReadinessLabel, canVerifyAdapter } from "./adapterReadiness";
 import { isLiveSessionStatus, isTerminalSessionStatus } from "./agentRuntime";
 import { pendingAgentInteraction, type AttentionItem } from "./attention";
 
 const TaskWorktreeList = lazy(() => import("./TaskWorktreeList"));
 import type { UpdateController } from "./updater";
-import type { ActivityEvent, Adapter, AgentAccessMode, BotProfile, GitDiff, GitStatus, OpsCard, OpsOrchestrationAction, OpsReviewEvidence, OpsState, PaneRuntime, Project, RoutePreview, Session, SessionSearchResult, UiPreferences, UtilityPanelTab } from "./types";
+import type { ActivityEvent, Adapter, AgentAccessMode, AgentMessage, BotProfile, GitDiff, GitStatus, OpsCard, OpsOrchestrationAction, OpsReviewEvidence, OpsState, PaneRuntime, Project, RoutePreview, Session, SessionSearchResult, UiPreferences, UtilityPanelTab } from "./types";
 
 export type ShellSurface = "home" | "bots" | "usage" | "terminal" | "ops" | "settings";
 type ProjectSurface = Extract<ShellSurface, "terminal" | "ops">;
@@ -1040,6 +1042,33 @@ function ActivityRow({ item, onOpen }: { item: ActivityEvent; onOpen?: () => voi
   );
 }
 
+function InboxDecision({ item, interaction, metadata, onRespond }: {
+  item: AttentionItem;
+  interaction: AgentMessage;
+  metadata: string;
+  onRespond: (approved: boolean, response?: string) => void;
+}) {
+  const [draft, setDraft] = useState("");
+  const question = interaction.kind === "question";
+  return <ActionCard
+    variant="decision"
+    decisionType={question ? "question" : "approval"}
+    interactionState={interaction.interactionState}
+    title={item.title}
+    summary={interaction.text || item.detail}
+    metadata={metadata}
+    draft={draft}
+    onDraftChange={setDraft}
+    choices={interaction.choices}
+    onChoice={(id) => onRespond(true, id)}
+    actions={[
+      { id: "decline", label: question ? "Cancel" : "Deny", intent: "secondary", onInvoke: () => onRespond(false) },
+      { id: "accept", label: question ? "Send answer" : "Approve", intent: "primary", disabled: question && !draft.trim(),
+        pending: interaction.interactionState === "submitting", onInvoke: () => onRespond(true, question ? draft.trim() : undefined) },
+    ]}
+  />;
+}
+
 export function UtilityPanelSurface({
   open,
   compact,
@@ -1100,7 +1129,7 @@ export function UtilityPanelSurface({
   onQueryRuntime: (runtime: PaneRuntime) => void;
   onResumeRuntime: (runtime: PaneRuntime) => void;
   onReviewTranscript: (runtime: PaneRuntime) => void;
-  onRespondRuntime: (runtime: PaneRuntime, approved: boolean) => void;
+  onRespondRuntime: (runtime: PaneRuntime, approved: boolean, response?: string) => void;
   onAcknowledgeAttention: (item: AttentionItem) => void;
   onAcknowledgeAll: () => void;
   onRefreshGit: () => void;
@@ -1137,26 +1166,26 @@ export function UtilityPanelSurface({
             <div className="wj-inbox-toolbar"><div><h3>Needs attention</h3><span aria-live="polite" aria-label={`${inboxCount} ${inboxCount === 1 ? "item" : "items"}`}>{inboxCount}</span></div>{unreadInboxCount > 0 && <Button size="xs" variant="ghost" onClick={onAcknowledgeAll}><CheckIcon />Mark all read</Button>}</div>
             {attention.map((item) => {
               const runtime = item.runtimeNodeId ? runtimeById.get(item.runtimeNodeId) : undefined;
-              const interaction = runtime ? pendingAgentInteraction(runtime.messages) : undefined;
+              const queue = item.sources.includes("queue");
+              const recover = runtime && ["failed", "disconnected"].includes(runtime.status);
+              const interaction = runtime && !queue && !recover ? pendingAgentInteraction(runtime.messages) : undefined;
               const submitting = interaction?.interactionState === "submitting";
-              const actions: ActionCardAction[] = interaction?.kind === "approval" && runtime ? [
-                { id: "deny", label: "Deny", intent: "secondary", disabled: submitting, onInvoke: () => onRespondRuntime(runtime, false) },
-                { id: "approve", label: "Approve", intent: "primary", disabled: submitting, pending: submitting, onInvoke: () => onRespondRuntime(runtime, true) },
-              ] : interaction?.kind === "question" ? [
-                { id: "answer", label: "Answer in chat", intent: "primary", onInvoke: () => onOpenAttention(item) },
-              ] : runtime && ["failed", "disconnected"].includes(runtime.status) ? [
+              const metadata = item.waitingTasks?.length ? `Waiting on this task · ${item.waitingTasks.join(", ")}` : item.sources.join(" · ");
+              const actions: ActionCardAction[] = queue ? [
+                { id: "queue", label: "Review queue", intent: "primary", onInvoke: () => onOpenAttention(item) },
+              ] : recover ? [
                 { id: "open", label: "Open", intent: "secondary", onInvoke: () => onOpenAttention(item) },
                 { id: "resume", label: "Resume", intent: "primary", onInvoke: () => onResumeRuntime(runtime) },
               ] : [{ id: "open", label: "Open", intent: "primary", onInvoke: () => onOpenAttention(item) }];
-              const inboxCard = interaction
-                ? <ActionCard compact variant="decision" decisionType={interaction.kind === "question" ? "question" : "approval"} interactionState={interaction.interactionState} title={item.title} summary={interaction.text || item.detail} metadata={item.sources.join(" · ")} actions={actions} />
-                : runtime && ["failed", "disconnected"].includes(runtime.status)
-                  ? <ActionCard compact variant="recovery" status={runtime.status} title={item.title} error={item.detail} metadata={item.sources.join(" · ")} actions={actions} />
-                  : <ActionCard compact variant="recommendation" status={item.status} title={item.title} recommendation="Inspect this intervention" rationale={item.detail} metadata={item.sources.join(" · ")} actions={actions} />;
+              const inboxCard = interaction && runtime
+                ? <InboxDecision key={`${runtime.sessionId}:${interaction.interactionId ?? interaction.id}`} item={item} interaction={interaction} metadata={metadata} onRespond={(approved, response) => onRespondRuntime(runtime, approved, response)} />
+                : queue || recover
+                  ? <ActionCard compact={!queue} variant="recovery" status={queue ? item.status : runtime?.status} title={item.title} error={item.detail} metadata={metadata} actions={actions} />
+                  : <ActionCard compact variant="recommendation" status={item.status} title={item.title} recommendation="Inspect this intervention" rationale={item.detail} metadata={metadata} actions={actions} />;
               return <ContextMenu key={item.id}>
                 <ContextMenuTrigger asChild><div className="wj-inbox-item">{inboxCard}</div></ContextMenuTrigger>
                 <ContextMenuContent className="min-w-48">
-                  <ContextMenuItem onSelect={() => onOpenAttention(item)}>{interaction?.kind === "question" ? "Answer in chat" : "Open"}</ContextMenuItem>
+                  <ContextMenuItem onSelect={() => onOpenAttention(item)}>{queue ? "Review queue" : "Open"}</ContextMenuItem>
                   {interaction?.kind === "approval" && <><ContextMenuItem disabled={submitting} onSelect={() => onRespondRuntime(runtime!, false)}><X />Deny</ContextMenuItem><ContextMenuItem disabled={submitting} onSelect={() => onRespondRuntime(runtime!, true)}><CheckIcon />Approve</ContextMenuItem></>}
                   {runtime && <><ContextMenuSeparator /><ContextMenuItem onSelect={() => onQueryRuntime(runtime)}><RefreshCw />Refresh status</ContextMenuItem><ContextMenuItem onSelect={() => onReviewTranscript(runtime)}><Terminal />Review transcript</ContextMenuItem>{["failed", "disconnected"].includes(runtime.status) && <ContextMenuItem onSelect={() => onResumeRuntime(runtime)}><Play />Resume agent</ContextMenuItem>}</>}
                   {item.activityIds.length > 0 && <ContextMenuItem onSelect={() => onAcknowledgeAttention(item)}><CheckIcon />Acknowledge</ContextMenuItem>}
@@ -1236,7 +1265,7 @@ export function UtilityPanelSurface({
                     <span><strong>{resolveAgentLabel(item.nodeTitle)}</strong><time>{formatTime(item.startedAt)}</time></span>
                     <small>{item.adapterId} · {resolveRunState(item.status).label}</small>
                     {preview && <p>{preview}</p>}
-                  </button></ContextMenuTrigger><ContextMenuContent><ContextMenuItem onSelect={() => onOpenSession(item)}><Terminal />Open session</ContextMenuItem><DevToolsContextItem /></ContextMenuContent></ContextMenu>;
+                  </button></ContextMenuTrigger><ContextMenuContent><ContextMenuItem onSelect={() => onOpenSession(item)}><Terminal />{"matchSeq" in item ? "Show match" : "Open session"}</ContextMenuItem><DevToolsContextItem /></ContextMenuContent></ContextMenu>;
                 })}</div> : <Empty icon={<Terminal />} title={searchingSessions ? "No matching sessions" : "No sessions yet"} detail={searchingSessions ? "Try a different transcript search." : "Shell and agent sessions will appear here with their saved transcripts."} />}
               </div>
             </ScrollArea></TabsContent>
@@ -1292,51 +1321,83 @@ export function UtilityPanelSurface({
 
 export function TranscriptDrawerSurface({
   transcript,
-  onLoadOlder,
+  onLoadPage,
   onClose,
 }: {
-  transcript?: {
-    title: string;
-    sessionId: string;
-    adapterId: string;
-    cwd: string;
-    status: string;
-    text: string;
-    chunkCount: number;
-    totalChunkCount: number;
-    hasMore: boolean;
-    loadingOlder?: boolean;
-  };
-  onLoadOlder: () => void;
+  transcript?: HistoryTranscript;
+  onLoadPage: (direction: "earlier" | "later") => void;
   onClose: () => void;
 }) {
+  const hit = useRef<HTMLElement>(null);
+  const match = transcript?.match;
   return (
     <Sheet open={Boolean(transcript)} onOpenChange={(open) => !open && onClose()}>
-      <SheetContent className="wj-drawer wj-transcript-drawer" side="right">
+      <SheetContent className="wj-drawer wj-transcript-drawer" side="right" onOpenAutoFocus={(event) => {
+        if (!hit.current) return;
+        event.preventDefault();
+        hit.current.focus({ preventScroll: true });
+        hit.current.scrollIntoView({ block: "center" });
+      }}>
         <SheetHeader>
           <SheetTitle>{transcript?.title ?? "Session transcript"}</SheetTitle>
           <SheetDescription>{transcript ? `${transcript.adapterId} · ${resolveRunState(transcript.status).label} · ${transcript.chunkCount} of ${transcript.totalChunkCount} chunks` : "Saved session transcript"}</SheetDescription>
         </SheetHeader>
         {transcript && <ScrollArea className="wj-drawer-body">
           <div className="wj-transcript-meta"><code>{transcript.cwd}</code><code>{transcript.sessionId}</code></div>
-          {transcript.hasMore && <Button type="button" variant="outline" size="sm" disabled={transcript.loadingOlder} onClick={onLoadOlder}>{transcript.loadingOlder ? "Loading earlier output…" : "Load earlier output"}</Button>}
-          <pre className="wj-transcript-content" tabIndex={0} aria-label={`${transcript.title} transcript`}>{transcript.text || "No transcript content was saved."}</pre>
+          {transcript.hasMore && <Button type="button" variant="outline" size="sm" disabled={Boolean(transcript.loading)} onClick={() => onLoadPage("earlier")}>{transcript.loading === "earlier" ? "Loading earlier output…" : "Load earlier output"}</Button>}
+          <pre className="wj-transcript-content" tabIndex={0} aria-label={`${transcript.title} transcript`}>{match
+            ? <>{transcript.text.slice(0, match.start)}<mark ref={hit} tabIndex={-1}>{transcript.text.slice(match.start, match.end)}</mark>{transcript.text.slice(match.end)}</>
+            : transcript.text || "No transcript content was saved."}</pre>
+          {transcript.nextSeq !== undefined && <Button type="button" variant="outline" size="sm" disabled={Boolean(transcript.loading)} onClick={() => onLoadPage("later")}>{transcript.loading === "later" ? "Loading later output…" : "Load later output"}</Button>}
         </ScrollArea>}
       </SheetContent>
     </Sheet>
   );
 }
 
+export function WorkerReportedChecks({ card }: { card: OpsCard }) {
+  if (!card.report?.checks.length) return null;
+  return <div className="mt-3 text-xs text-muted-foreground">
+    <strong>Worker-reported checks</strong>
+    <ul className="mt-1 space-y-1 wrap-anywhere">{card.report.checks.map((check, index) => <li key={index}>{check}</li>)}</ul>
+  </div>;
+}
+
+function VerificationControls({ command, cwd, disabled, onRun }: {
+  command: string;
+  cwd?: string;
+  disabled: boolean;
+  onRun: (remember: boolean) => void;
+}) {
+  const [remember, setRemember] = useState(false);
+  return <div className="space-y-3">
+    <code className="block whitespace-pre-wrap wrap-anywhere text-foreground">{command}</code>
+    {cwd && <code className="block wrap-anywhere">{cwd}</code>}
+    <Label className="items-start text-xs leading-4">
+      <Checkbox checked={remember} disabled={disabled} onCheckedChange={(checked) => setRemember(checked === true)} />
+      Auto-run this command for this project until restart
+    </Label>
+    <p>Runs in your local shell. Future tasks can change the code this command executes.</p>
+    <Button size="sm" disabled={disabled} onClick={() => onRun(remember)}>Run verification</Button>
+  </div>;
+}
+
 export function ReviewDrawerSurface({
   reviewCard,
+  projectPath,
   reviewEvidenceReady,
   reviewEvidenceMessage,
   evidence,
+  verificationBusy,
+  onRunVerification,
+  onCancelVerification,
+  onViewVerificationOutput,
   onClose,
   onReviewAction,
   onRequestChanges,
 }: {
   reviewCard?: OpsCard;
+  projectPath?: string;
   reviewEvidenceReady: boolean;
   reviewEvidenceMessage: string;
   evidence?: OpsReviewEvidence;
@@ -1345,7 +1406,7 @@ export function ReviewDrawerSurface({
   onClose: () => void;
   onReviewAction: (approved: boolean) => Promise<void>;
   onStartReviewer?: (card: OpsCard) => Promise<boolean>;
-  onRunVerification?: (card: OpsCard) => Promise<void>;
+  onRunVerification?: (card: OpsCard, remember: boolean) => Promise<void>;
   onCancelVerification?: (card: OpsCard) => Promise<void>;
   onViewVerificationOutput?: (card: OpsCard) => Promise<void>;
   onRequestChanges: (card: OpsCard, feedback: string) => Promise<boolean>;
@@ -1355,36 +1416,68 @@ export function ReviewDrawerSurface({
   const [feedback, setFeedback] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const humanAcceptance = reviewCard?.reviewPolicy === "human";
+  const integrated = reviewCard?.reconciliation?.status === "integrated";
+  const humanAcceptance = reviewCard && !integrated && needsHumanAcceptance(reviewCard);
+  const run = reviewCard?.verificationRun;
+  const command = reviewCard?.verificationCommand;
+  const cwd = reviewCard?.taskLane?.cwd ?? projectPath;
+  const snapshotId = reviewEvidenceReady ? evidence?.snapshotId : undefined;
+  const passed = reviewCard && opsVerificationPassed(reviewCard, snapshotId);
+  const awaitingSnapshot = !integrated && run?.status === "passed" && reviewCard?.taskLane && !reviewCard.taskLane.closedAt && !snapshotId;
+  const stale = !integrated && run?.status === "passed" && !passed && !awaitingSnapshot;
+  const verifying = verificationBusy || run?.status === "running";
+  const pending = reviewCard?.reconciliation?.status === "needs_human" || humanAcceptance;
+  const needsVerification = reviewCard?.report && (pending || verifying) && !reviewCard.taskLane?.closedAt;
+  const missingCommand = needsVerification && !command?.trim();
+  const manualShared = missingCommand && !reviewCard?.taskLane;
   const retryableReconciliation = reviewCard?.reconciliation?.status === "needs_human"
     && ["target_dirty", "error"].includes(reviewCard.reconciliation.reason ?? "");
-  const requestChanges = () => {
-    if (!reviewCard || !feedback.trim()) return;
+  const submit = (action: () => Promise<void>) => {
     setBusy(true);
     setError("");
-    void onRequestChanges(reviewCard, feedback).then((started) => {
-      if (started) setFeedback("");
-    }).catch((cause) => setError(cause instanceof Error ? cause.message : String(cause))).finally(() => setBusy(false));
+    void action().catch((cause) => setError(cause instanceof Error ? cause.message : String(cause))).finally(() => setBusy(false));
+  };
+  const requestChanges = () => {
+    if (!reviewCard || !feedback.trim()) return;
+    submit(async () => {
+      if (await onRequestChanges(reviewCard, feedback)) setFeedback("");
+    });
   };
   return <Sheet open={Boolean(reviewCard)} onOpenChange={(open) => { if (!open) onClose(); }}>
     <SheetContent className="wj-drawer" side="right" style={{ "--wj-drawer-width": `${drawerWidth}px` } as React.CSSProperties}>
       <div className="wj-drawer-resizer" role="separator" tabIndex={0} aria-label="Resize task evidence" aria-orientation="vertical" aria-valuemin={320} aria-valuemax={760} aria-valuenow={drawerWidth} onPointerDown={(event) => beginHorizontalResize(event, drawerWidth, 320, 760, -1, setDrawerWidth)} />
       <SheetHeader><SheetTitle>Task evidence</SheetTitle><SheetDescription>Worker results and automatic reconciliation state.</SheetDescription></SheetHeader>
       {reviewCard && <ScrollArea className="wj-drawer-body"><div className="wj-drawer-review">
-        <ActionCard variant="evidence" title={reviewCard.title} summary={reviewCard.report?.summary || reviewCard.lastNote || reviewCard.detail} source={reviewCard.report ? "worker report" : "legacy handoff"} status="completed">
+        <ActionCard variant="evidence" title={reviewCard.title} summary={reviewCard.report?.summary || reviewCard.lastNote || reviewCard.detail} source={reviewCard.report ? "worker report" : "legacy handoff"} status="recorded">
           {reviewCard.report?.evidence && <p className="mt-3 text-sm text-muted-foreground">{reviewCard.report.evidence}</p>}
-          {reviewCard.report && reviewCard.report.checks.length > 0 && <div className="wj-floor-inspector-checks mt-4">{reviewCard.report.checks.map((check) => <span data-passed key={check}><CheckIcon />{check}</span>)}</div>}
+          <WorkerReportedChecks card={reviewCard} />
           {reviewCard.report && reviewCard.report.risks.length > 0 && <div className="wj-inspector-warning mt-4"><CircleDot />{reviewCard.report.risks.join(" · ")}</div>}
         </ActionCard>
+        {(run || (needsVerification && (!retryableReconciliation || manualShared))) && <ActionCard variant="evidence" title={integrated ? "Last local run" : "Local verification"} source="wheeljack"
+          status={verifying ? "verifying" : awaitingSnapshot ? "pending" : stale ? "stale" : run?.status ?? "pending"}
+          summary={awaitingSnapshot ? "Waiting for the current task snapshot." : stale ? opsVerificationStaleReason(reviewCard, snapshotId) ?? "Run verification again." : run?.message}>
+          {missingCommand && <p>{manualShared ? "No verification command. Accepting this shared task skips local verification." : "Use Edit contract in Plan to add a verification command."}</p>}
+          {!missingCommand && (needsVerification && command && onRunVerification
+            ? <VerificationControls key={JSON.stringify([reviewCard.id, cwd, command])} command={command} cwd={cwd} disabled={busy || verifying} onRun={(remember) => submit(() => onRunVerification(reviewCard, remember))} />
+            : <code className="wrap-anywhere">{run?.command ?? command}</code>)}
+          {run && onViewVerificationOutput && <Button className="mt-2" variant="outline" size="sm" disabled={busy} onClick={() => submit(() => onViewVerificationOutput(reviewCard))}>View output</Button>}
+          {run?.status === "running" && onCancelVerification && <Button className="mt-2" variant="outline" size="sm" disabled={busy} onClick={() => submit(() => onCancelVerification(reviewCard))}>Stop verification</Button>}
+          {!pending && error && <p className="text-sm text-destructive" role="alert">{error}</p>}
+        </ActionCard>}
         <ActionCard variant="evidence" title="Reconciliation" summary={reviewCard.reconciliation?.message || "Queued for automatic reconciliation."} source="wheeljack core" status={reviewCard.reconciliation?.status === "integrated" ? "completed" : reviewCard.reconciliation?.status === "needs_human" ? "review" : "verifying"}>
           {reviewCard.taskLane && <div className="wj-transcript-meta"><code>{reviewCard.taskLane.branch}</code><code>{reviewCard.taskLane.baseCommit.slice(0, 10)}</code><code>{reviewCard.taskLane.worktreePath}</code></div>}
         </ActionCard>
         <ActionCard variant="evidence" title="Repository evidence" summary={reviewEvidenceMessage} source={reviewCard.taskLane ? "task worktree" : "shared checkout"} status={reviewEvidenceReady ? "completed" : "pending"} detailLabel={evidence?.changedFiles.length ? `Show ${evidence.changedFiles.length} changed ${evidence.changedFiles.length === 1 ? "file" : "files"}` : "Show repository evidence"} details={<>{evidence?.changedFiles.map((file) => <div className="wj-file-row" key={file}><Files />{file}</div>)}{evidence?.text && <pre className="wj-diff mt-3">{evidence.text}</pre>}</>} />
       </div></ScrollArea>}
-      {reviewCard && (humanAcceptance || reviewCard.reconciliation?.status === "needs_human") && <div className="wj-drawer-footer space-y-2">
+      {reviewCard && pending && <div className="wj-drawer-footer flex-col">
         {!retryableReconciliation && <Textarea aria-label="Task feedback" value={feedback} onChange={(event) => setFeedback(event.target.value)} placeholder="Describe what the worker should repair…" />}
         {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
-        <div className="flex justify-end gap-2">{!retryableReconciliation && <Button variant="outline" disabled={busy || !feedback.trim()} onClick={requestChanges}>Send repair task</Button>}{(humanAcceptance || retryableReconciliation) && <Button disabled={busy} onClick={() => { setBusy(true); void onReviewAction(true).finally(() => setBusy(false)); }}>{humanAcceptance ? "Accept and reconcile" : "Retry reconciliation"}</Button>}</div>
+        <div className="flex flex-wrap justify-end gap-2">
+          {!retryableReconciliation && <Button variant="outline" disabled={busy || verifying || !feedback.trim()} onClick={requestChanges}>Send repair task</Button>}
+          {(humanAcceptance || manualShared || retryableReconciliation) && <Button disabled={busy || verifying || (humanAcceptance && !manualShared && !passed)} onClick={() => submit(() => onReviewAction(true))}>
+            {manualShared ? "Accept without verification" : humanAcceptance ? "Accept and reconcile" : "Retry reconciliation"}
+          </Button>}
+        </div>
       </div>}
     </SheetContent>
   </Sheet>;

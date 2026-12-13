@@ -826,8 +826,8 @@ await waitFor(`Boolean(document.querySelector("#task-brief"))`, "open task compo
 const opsTaskTitle = "WHEELJACK_OPS_PERSISTENCE";
 const editedOpsTaskTitle = `${opsTaskTitle}_EDITED`;
 const opsTaskDefinition = "The isolated lane is self-checked, reconciled, integrated, and removed safely.";
-const opsVerificationCommand = "git diff --check";
-const opsTaskBrief = `${opsTaskTitle}: create a complete isolated task-lane persistence contract.`;
+const opsVerificationCommand = "git grep -q WHEELJACK_LANE_ONLY -- lane-proof.txt";
+const opsTaskBrief = `${opsTaskTitle}: create a complete isolated task-lane persistence contract. VERIFICATION_BASE64:${Buffer.from(opsVerificationCommand).toString("base64")}`;
 await rm(taskCompletionPath, { force: true });
 await evaluate(`(()=>{const input=document.querySelector("#task-brief");if(!input)return false;const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set;setter.call(input,${JSON.stringify(opsTaskBrief)});input.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText",data:${JSON.stringify(opsTaskBrief)}}));return true})()`);
 await waitFor(`document.querySelector("#task-brief")?.value===${JSON.stringify(opsTaskBrief)}`, "controlled general task brief");
@@ -975,7 +975,6 @@ if (
   throw new Error(`Task review crossed checkout boundaries: ${JSON.stringify(isolatedReview)}`);
 }
 
-await Bun.write(primaryProofPath, primaryProofBaseline);
 for (const args of [
   ["add", "--", "lane-proof.txt"],
   ["commit", "--quiet", "-m", "Complete isolated task-lane smoke"],
@@ -1011,6 +1010,43 @@ await coreCall("coordination_board_ensure", {
   },
 });
 await Bun.write(taskCompletionPath, "complete\n");
+// Keep the target dirty until the successful run has been persisted, so even a fast
+// check cannot race this assertion and integrate the fixture before we inspect it.
+await waitForPersistedCard(
+  laneCard.id,
+  (card) => card.reconciliation?.status === "needs_human" && card.reconciliation.reason === "verification" && !card.verificationRun,
+  "worker report awaiting local verification",
+);
+const laneReview = `.wj-task-card[data-task-id="${laneCard.id}"] .wj-task-intervention:not(:disabled)`;
+await waitFor(`Boolean(document.querySelector(${JSON.stringify(laneReview)}))`, "task-specific review action");
+await evaluate(`document.querySelector(${JSON.stringify(laneReview)}).click()`);
+await waitFor(`Boolean(document.querySelector(".wj-drawer-review"))`, "task evidence drawer");
+const ranLaneCheck = await evaluate(`(()=>{
+  const drawer = document.querySelector(".wj-drawer-review");
+  const check = [...drawer.querySelectorAll("article")].find(item => item.querySelector("strong")?.textContent === "Local verification");
+  if (drawer.querySelector("strong")?.textContent !== ${JSON.stringify(editedOpsTaskTitle)}
+    || check?.querySelector("code")?.textContent !== ${JSON.stringify(opsVerificationCommand)}
+    || check.querySelector('[role="checkbox"]')?.getAttribute("aria-checked") !== "false") return false;
+  const button = [...check.querySelectorAll("button")].find(item => item.textContent.trim() === "Run verification" && !item.disabled);
+  button?.click();
+  return Boolean(button);
+})()`);
+if (!ranLaneCheck) throw new Error("Could not run the expected one-time check for the isolated smoke task.");
+const { card: checkedLane } = await waitForPersistedCard(
+  laneCard.id,
+  (card) => card.reconciliation?.reason === "target_dirty" || card.verificationRun?.status === "failed",
+  "local verification before integration",
+);
+const check = checkedLane.verificationRun;
+if (checkedLane.completedAt || check?.status !== "passed" || check.exitCode !== 0 ||
+    check.command !== opsVerificationCommand || !samePath(check.cwd, taskLane.cwd) ||
+    check.snapshotId !== isolatedReview.snapshotId) {
+  throw new Error(`Unexpected local verification result: ${JSON.stringify(checkedLane)}`);
+}
+await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+await waitFor(`!document.querySelector(".wj-drawer-review")`, "closed task evidence drawer");
+await Bun.write(primaryProofPath, primaryProofBaseline);
 const approvedTaskState = await waitForPersistedCard(
   laneCard.id,
   (card, state) => card.reconciliation?.status === "integrated" && Boolean(card.completedAt) && state.columns?.some((column) => column.id === card.columnId && column.role === "done"),

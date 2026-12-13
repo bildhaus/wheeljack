@@ -86,6 +86,10 @@ export function opsCardPresence(
         : runtimes.length ? "working" : "idle";
 }
 
+export function needsHumanAcceptance(card: OpsCard): boolean {
+  return card.reviewPolicy === "human" && !card.verificationRun?.humanAcceptedAt;
+}
+
 export function opsAttentionReason(
   card: OpsCard,
   role: "queued" | "active" | "review" | "done",
@@ -98,7 +102,7 @@ export function opsAttentionReason(
   if (hasFileConflict && !opsAgentsCoordinating(statuses, hasFileConflict)) return "Overlapping file claims";
   if (card.paused) return "Work is paused";
   if (card.reconciliation?.status === "needs_human") return card.reconciliation.message || "Reconciliation needs a decision";
-  if (role === "review" && card.report && card.reviewPolicy === "human") return "Human acceptance was explicitly requested";
+  if (role === "review" && card.report && needsHumanAcceptance(card)) return "Human acceptance was explicitly requested";
   if (role === "review" && card.report) return undefined;
   if (role === "review" && opsVerificationContractIssues(card).length) return "Verification contract is incomplete";
   if (role === "review" && opsReviewVerdict(card)?.status === "changes_requested") return "Reviewer requested changes";
@@ -130,11 +134,16 @@ export function opsExecutionLane(
 
 export function opsVerificationProgress(card: OpsCard, hasFileConflict: boolean) {
   if (card.report) {
+    const run = card.verificationRun;
+    const integrated = card.reconciliation?.status === "integrated";
+    const checked = integrated
+      ? run?.status === "passed" && run.exitCode === 0 && (!card.taskLane || Boolean(run.snapshotId))
+      : card.reconciliation?.reason !== "verification" && opsVerificationPassed(card, run?.snapshotId);
     const checks = [
       { label: "Worker report", passed: true },
-      { label: "Self-check evidence", passed: card.report.checks.length > 0 },
+      { label: "Local check passed", passed: checked },
       { label: "No file conflicts", passed: !hasFileConflict },
-      { label: "Reconciled", passed: card.reconciliation?.status === "integrated" },
+      { label: "Reconciled", passed: integrated },
     ];
     return { passed: checks.filter((check) => check.passed).length, total: checks.length, checks };
   }
@@ -248,6 +257,14 @@ export function opsVerificationStaleReason(card: OpsCard, snapshotId?: string): 
   return undefined;
 }
 
+export function opsVerificationPassed(card: OpsCard, snapshotId?: string): boolean {
+  const run = card.verificationRun;
+  if (run?.status !== "passed" || run.exitCode !== 0 || !run.command.trim() || run.command !== card.verificationCommand) return false;
+  return card.taskLane
+    ? !opsVerificationStaleReason(card, snapshotId)
+    : !run.baseCommit && !run.worktreePath;
+}
+
 export function opsVerificationApproval(
   card: OpsCard,
   hasFileConflict: boolean,
@@ -274,7 +291,7 @@ export function opsVerificationApproval(
 }
 
 export function opsCanCompleteWithOverride(card: OpsCard): boolean {
-  return !card.taskLane;
+  return !card.taskLane && !card.verificationCommand?.trim();
 }
 
 export function opsVerificationCompletion(

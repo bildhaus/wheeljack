@@ -2,6 +2,9 @@ import { AI, Briefcase, CheckIcon, ChevronDownIcon, ChevronRight, ChevronsLeft, 
 
 import Markdown from "react-markdown";
 
+import { RunHistory, type RunActions } from "./RunHistory";
+import { ExecutionPreview, type PreviewContext } from "./ExecutionPreview";
+
 import { Badge } from "./components/ui/badge";
 
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./components/ui/alert-dialog";
@@ -62,10 +65,22 @@ import type { ActivityEvent, AgentAutonomyPolicy, CanvasNode, BotSnapshot, OpsCa
 
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import { ProjectEmptyState, reviewPolicyLabels, formatTime, DevToolsContextItem, ReviewPolicyOptions, formatOpsElapsed, formatOpsRelative, humanizeFloorAttentionDetail, opsCanReturnDirectlyToReady, opsActionTitle, taskWorkspaceLabel, opsCardDisplayStatus, Empty, beginHorizontalResize, normalizeFloorRailWidth, FLOOR_RAIL_MIN_WIDTH, FLOOR_RAIL_MAX_WIDTH, FLOOR_RAIL_DEFAULT_WIDTH, type PendingOpsAction, type OpsPage } from "./ParitySurfaces";
+import { ProjectEmptyState, reviewPolicyLabels, formatTime, DevToolsContextItem, ReviewPolicyOptions, WorkerReportedChecks, formatOpsElapsed, formatOpsRelative, humanizeFloorAttentionDetail, opsCanReturnDirectlyToReady, opsActionTitle, taskWorkspaceLabel, opsCardDisplayStatus, Empty, beginHorizontalResize, normalizeFloorRailWidth, FLOOR_RAIL_MIN_WIDTH, FLOOR_RAIL_MAX_WIDTH, FLOOR_RAIL_DEFAULT_WIDTH, type PendingOpsAction, type OpsPage } from "./ParitySurfaces";
 
-type OpsTaskEditablePatch = Partial<Pick<OpsCard, "title" | "detail" | "definitionOfDone" | "constraints" | "verificationCommand" | "reviewPolicy">>;
+type OpsTaskEditablePatch = Partial<Pick<OpsCard, "title" | "detail" | "definitionOfDone" | "constraints" | "verificationCommand" | "reviewPolicy" | "workerAdapterId">>;
 const OpsArchiveDialogs = lazy(() => import("./OpsArchiveDialogs"));
+
+function InspectorChecks({ card }: { card: OpsCard }) {
+  const run = card.verificationRun;
+  return <>
+    <WorkerReportedChecks card={card} />
+    {run && <div className="mt-3 space-y-1 text-xs text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-2"><strong>Last local run</strong><RunStateBadge status={run.status === "running" ? "verifying" : run.status} variant="compact" /></div>
+      <code className="block wrap-anywhere">{run.command}</code>
+      {run.message && run.status !== "passed" && <p className="wrap-anywhere">{run.message}</p>}
+    </div>}
+  </>;
+}
 
 export function OpsSurface({
   page,
@@ -81,6 +96,8 @@ export function OpsSurface({
   onGenerateTasks,
   taskAgentAvailable,
   taskAgentName,
+  previewContext,
+  runActions,
   onUpdate,
   onDelete,
   onArchiveDone,
@@ -149,6 +166,8 @@ export function OpsSurface({
   onGenerateTasks: (brief: string) => Promise<number>;
   taskAgentAvailable: boolean;
   taskAgentName: string;
+  previewContext?: PreviewContext;
+  runActions?: RunActions;
   onUpdate: (card: OpsCard, change: OpsTaskEditablePatch) => void;
   onDelete: (card: OpsCard) => Promise<void>;
   onArchiveDone: (cardIds: string[]) => Promise<void>;
@@ -561,6 +580,13 @@ export function OpsSurface({
               </DropdownMenuContent>
             </DropdownMenu>
           )}
+          {previewContext && runActions && page === "floor" && <RunHistory
+            key={`history:${previewContext.projectId}`} context={previewContext} actions={runActions} state={state} runtimes={runtimes} pickup={autonomousPickup}
+          />}
+          {previewContext && (page === "floor" || page === "board") && <ExecutionPreview
+            edits={{ maxLimit: agentAutonomyPolicy.maxConcurrentAgents, onLimitChange: onAutonomousConcurrencyChange, onUpdate, onDependencies }}
+            key={previewContext.projectId} context={previewContext} state={state} limit={autonomousConcurrency} enabled={autonomousPickup}
+          />}
           {boardWritable && <Button className="wj-new-task-action" size="sm" aria-expanded={composerOpen} disabled={taskCreationBusy} onClick={() => {
             if (page !== "board") {
               onPage("board");
@@ -1305,7 +1331,8 @@ export function OpsSurface({
               </section>
               <section>
                 <div className="wj-inspector-section-title"><span>Verification evidence</span><strong>{inspectedVerification?.passed}/{inspectedVerification?.total}</strong></div>
-                <div className="wj-inspector-checks">{inspectedVerification?.checks.map((check) => <div data-passed={check.passed || undefined} key={check.label}><CheckIcon /><span>{check.label}</span></div>)}</div>
+                <div className="wj-inspector-checks">{inspectedVerification?.checks.map((check) => <div data-passed={check.passed || undefined} key={check.label}>{check.passed ? <CheckIcon /> : <CircleDot />}<span>{check.label}</span></div>)}</div>
+                <InspectorChecks card={inspectedCard} />
                 {inspectedConflictFiles.length > 0 && <div className="wj-inspector-warning"><CircleDot />Resolve {inspectedConflictFiles.length} overlapping file {inspectedConflictFiles.length === 1 ? "claim" : "claims"} before approval.</div>}
               </section>
               {(inspectedCard.dependencyIds?.length || inspectedCard.expectedFiles.length) ? <section>
@@ -1557,7 +1584,7 @@ export function FloorSurface({
         <small>{actionDetail}</small>
       </div>
       <div className="wj-floor-agent-metrics">
-        {task ? <><strong>{task.verification.passed}/{task.verification.total} checks</strong><small>{elapsed ?? lastActive ?? "Not timed"}</small></> : <><strong>{resolveRunState(agent.status).label}</strong><small>{lastActive ?? "No activity"}</small></>}
+        {task ? <><strong>Evidence {task.verification.passed}/{task.verification.total}</strong><small>{elapsed ?? lastActive ?? "Not timed"}</small></> : <><strong>{resolveRunState(agent.status).label}</strong><small>{lastActive ?? "No activity"}</small></>}
       </div>
       <footer>
         {runtime && task && ["starting", "running", "in_progress"].includes(runtime.status) && <>
@@ -1587,7 +1614,7 @@ export function FloorSurface({
   };
   const renderReadyTask = (task: OpsFloorTask, index: number) => <article className="wj-floor-queue-row" data-card-id={task.card.id} key={task.card.id}>
     <span className="wj-floor-queue-position" aria-label={`Queue position ${index + 1}`}>{String(index + 1).padStart(2, "0")}</span>
-    <button className="wj-floor-queue-task" type="button" onClick={() => dockInspect(task.card.id)}><strong>{task.card.title}</strong><small>{task.card.dependencyIds?.length ? `${task.card.dependencyIds.length} relationships · eligible` : "Eligible"} · {task.verification.passed}/{task.verification.total} checks</small></button>
+    <button className="wj-floor-queue-task" type="button" onClick={() => dockInspect(task.card.id)}><strong>{task.card.title}</strong><small>{task.card.dependencyIds?.length ? `${task.card.dependencyIds.length} relationships · eligible` : "Eligible"} · Evidence {task.verification.passed}/{task.verification.total}</small></button>
     <Button variant="outline" size="sm" onClick={() => void onStartAgent(task.card)}><Play />Start</Button>
   </article>;
   const floorAttentionActions = (item: OpsFloorAttention): ActionCardAction[] => {
@@ -1655,12 +1682,19 @@ export function FloorSurface({
       </section>
       <section><div className="wj-floor-inspector-label"><span>Workspace</span></div><p className="wj-floor-inspector-code">{taskWorkspaceLabel(dockedCard, projectIsRepo)}</p>{dockedCard.taskLane && <><code>{dockedCard.taskLane.branch}</code><code>{dockedCard.taskLane.cwd}</code></>}</section>
       {dockedAttention && <section><div className="wj-floor-inspector-label"><span>Intervention evidence</span><RunStateBadge status={dockedAttention.kind} variant="compact" /></div><p>{dockedAttention.reason}</p></section>}
-      <section><div className="wj-floor-inspector-label"><span>Evidence and reconciliation</span><strong>{dockedVerification?.passed}/{dockedVerification?.total}</strong></div><div className="wj-floor-inspector-checks">{dockedVerification?.checks.map((check) => <span data-passed={check.passed || undefined} key={check.label}><CheckIcon />{check.label}</span>)}</div>{dockedCard.report?.evidence && <p>{dockedCard.report.evidence}</p>}{dockedCard.reconciliation?.message && <small>{dockedCard.reconciliation.message}</small>}{dockedConflictFiles.length > 0 && <p className="wj-floor-inspector-warning"><CircleDot />{dockedConflictFiles.length} file {dockedConflictFiles.length === 1 ? "contention" : "contentions"}</p>}</section>
+      <section>
+        <div className="wj-floor-inspector-label"><span>Evidence and reconciliation</span><strong>{dockedVerification?.passed}/{dockedVerification?.total}</strong></div>
+        <div className="wj-floor-inspector-checks">{dockedVerification?.checks.map((check) => <span data-passed={check.passed || undefined} key={check.label}>{check.passed ? <CheckIcon /> : <CircleDot />}{check.label}</span>)}</div>
+        {dockedCard.report?.evidence && <p>{dockedCard.report.evidence}</p>}
+        <InspectorChecks card={dockedCard} />
+        {dockedCard.reconciliation?.message && <small>{dockedCard.reconciliation.message}</small>}
+        {dockedConflictFiles.length > 0 && <p className="wj-floor-inspector-warning"><CircleDot />{dockedConflictFiles.length} file {dockedConflictFiles.length === 1 ? "contention" : "contentions"}</p>}
+      </section>
       {(dockedCard.dependencyIds?.length || dockedCard.expectedFiles.length) ? <section><div className="wj-floor-inspector-label"><span>Working set</span></div>{Boolean(dockedCard.dependencyIds?.length) && <div className="wj-floor-inspector-list"><strong>Relationships</strong>{dockedCard.dependencyIds?.map((id) => <span key={id}>{cardById.get(id)?.title ?? id} · {dockedCard.dependencyKinds?.[id] === "hard" ? "Hard" : "Soft"}</span>)}</div>}{dockedCard.expectedFiles.length > 0 && <div className="wj-floor-inspector-list"><strong>Claimed files</strong>{dockedCard.expectedFiles.map((file) => <code key={file}>{file}</code>)}</div>}</section> : null}
       {dockedCard.steeringDirective && <section><div className="wj-floor-inspector-label"><span>Latest directive</span><RunStateBadge status={dockedCard.steeringDirective.status} variant="compact" /></div><p>{dockedCard.steeringDirective.text}</p>{dockedCard.steeringDirective.error && <small>{dockedCard.steeringDirective.error}</small>}</section>}
       <section><div className="wj-floor-inspector-label"><span>Task timeline</span><strong>{dockedTimeline.length}</strong></div><ol className="wj-floor-inspector-events">{dockedTimeline.map((item) => <li data-kind={item.kind} key={item.id}><span /><div><strong>{item.message}</strong><small>{item.actor ? `${agentName(item.actor)} · ` : ""}{formatTime(item.timestamp)}</small></div></li>)}</ol>{!dockedTimeline.length && <p className="wj-floor-empty">No task activity yet.</p>}</section>
     </div>
-    <footer className="wj-floor-inspector-actions">{dockedRuntime && <Button size="xs" onClick={() => onOpenRuntime(dockedRuntime)}><Terminal />Open agent</Button>}{dockedRole === "review" && dockedCard.reviewPolicy === "human" && <Button size="xs" onClick={() => onReview(dockedCard)}><Search />Review evidence</Button>}{dockedRole === "queued" && !dockedCard.assigneeIds.length && <Button size="xs" onClick={() => void onStartAgent(dockedCard)}><Play />Start now</Button>}<Button variant="outline" size="xs" onClick={() => onInspect(dockedCard.id)}>Full details</Button></footer>
+    <footer className="wj-floor-inspector-actions">{dockedRuntime && <Button size="xs" onClick={() => onOpenRuntime(dockedRuntime)}><Terminal />Open agent</Button>}{dockedRole === "review" && (dockedCard.reviewPolicy === "human" || dockedCard.reconciliation?.status === "needs_human") && <Button size="xs" onClick={() => onReview(dockedCard)}><Search />Review evidence</Button>}{dockedRole === "queued" && !dockedCard.assigneeIds.length && <Button size="xs" onClick={() => void onStartAgent(dockedCard)}><Play />Start now</Button>}<Button variant="outline" size="xs" onClick={() => onInspect(dockedCard.id)}>Full details</Button></footer>
   </section> : undefined;
   const concurrencyOptions = Array.from({ length: Math.max(1, Math.min(8, maxAutonomousConcurrency)) }, (_, index) => index + 1);
   const runGraphSummary = runGraphModel.emptyWindow

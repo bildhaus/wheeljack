@@ -156,9 +156,10 @@ test("keeps the active turn visible and makes stop a distinct action", async () 
   expect(screen.getByRole("button", { name: "Queue prompt" })).toBeTruthy();
 });
 
-test("shows durable prompt recovery actions", async () => {
+test.each(["running", "failed"])("shows durable prompt recovery actions when the session is %s", async (status) => {
   const user = userEvent.setup();
   const { callbacks } = renderChat({
+    status,
     promptDeliveries: [promptDelivery({
       id: "delivery-one",
       sessionId: "session-one",

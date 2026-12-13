@@ -52,6 +52,81 @@ pub(crate) struct OpsTaskLease {
     pub(crate) expires_at: String,
 }
 
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OpsRunSession {
+    pub(crate) session_id: String,
+    pub(crate) node_id: String,
+    pub(crate) agent_name: String,
+    pub(crate) task_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub(crate) task_title: Option<String>,
+    pub(crate) adapter_id: String,
+    pub(crate) cwd: String,
+    pub(crate) started_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub(crate) ended_at: Option<String>,
+    pub(crate) status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub(crate) exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub(crate) input_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub(crate) output_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub(crate) resumed_from_session_id: Option<String>,
+}
+
+pub(crate) fn load_ops_run_history(
+    db: &Connection,
+    project_id: &str,
+) -> Result<Vec<OpsRunSession>> {
+    // Task panes are removed after completion. Resolve project membership from the
+    // launch canvas and count observed tokens regardless of billing classification.
+    let mut statement = db.prepare(
+        "SELECT s.id, s.node_id, COALESCE(NULLIF(s.node_title, ''), s.node_id),
+                json_extract(s.command_json, '$.taskId'), json_extract(s.command_json, '$.taskTitle'),
+                s.adapter_id, s.cwd, COALESCE(s.started_at, s.created_at), s.ended_at, s.status,
+                s.exit_code, SUM(u.input_tokens), SUM(u.output_tokens),
+                json_extract(s.command_json, '$.resumedFromSessionId')
+         FROM sessions s
+         JOIN canvases c ON c.id = json_extract(s.command_json, '$.canvasId')
+         LEFT JOIN usage_records u ON u.session_id = s.id
+         WHERE c.project_id = ?1 AND json_valid(s.command_json)
+           AND json_extract(s.command_json, '$.source') = 'structured_agent'
+           AND json_type(s.command_json, '$.taskId') = 'text'
+           AND trim(json_extract(s.command_json, '$.taskId')) <> ''
+         GROUP BY s.id
+         ORDER BY COALESCE(s.started_at, s.created_at), s.id",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        Ok(OpsRunSession {
+            session_id: row.get(0)?,
+            node_id: row.get(1)?,
+            agent_name: row.get(2)?,
+            task_id: row.get(3)?,
+            task_title: row.get(4)?,
+            adapter_id: row.get(5)?,
+            cwd: row.get(6)?,
+            started_at: row.get(7)?,
+            ended_at: row.get(8)?,
+            status: row.get(9)?,
+            exit_code: row.get(10)?,
+            input_tokens: row.get(11)?,
+            output_tokens: row.get(12)?,
+            resumed_from_session_id: row.get(13)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub(crate) fn load_ops_state(db: &Connection, canvas_id: &str) -> Result<Option<OpsStateRecord>> {
     db.query_row(
         "SELECT canvas_id, project_id, revision, state_json, updated_at
@@ -323,6 +398,88 @@ pub(crate) fn load_ops_scheduler_config(
     .map_err(Into::into)
 }
 
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OpsPreviewStart {
+    pub(crate) task_id: String,
+    pub(crate) adapter_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OpsSchedulerPreview {
+    pub(crate) concurrency_limit: u8,
+    pub(crate) claimed_task_ids: Vec<String>,
+    pub(crate) starts: Vec<OpsPreviewStart>,
+    pub(crate) waiting_task_ids: Vec<String>,
+}
+
+// Preview the current board, including unsaved edits. Never tick, extend, or claim leases here.
+pub(crate) fn preview_ops_scheduler(
+    db: &Connection,
+    request: OpsSchedulerPreviewRequest,
+) -> Result<OpsSchedulerPreview> {
+    let project_id = required_field(&request.project_id, "projectId")?;
+    let config = load_ops_scheduler_config(db, project_id)?.filter(|c| c.enabled && !c.paused);
+    let limit = config
+        .as_ref()
+        .map_or(request.concurrency_limit.clamp(1, 8), |c| {
+            c.concurrency_limit
+        });
+    let adapter = config
+        .as_ref()
+        .and_then(|c| c.adapter_id.as_ref())
+        .unwrap_or(&request.adapter_id);
+    let eligible = eligible_task_ids(&request.state);
+    let mut leases = db.prepare(&format!(
+        "SELECT task_id, state, adapter_id FROM ops_task_leases
+         WHERE project_id = ?1 AND state IN ('claimed', 'pending')
+           AND (expires_at > ?2 OR (state = 'claimed' AND {LEASE_HAS_LIVE_SESSION}))
+         ORDER BY leased_at ASC"
+    ))?;
+    let mut rows = leases.query(params![project_id, now()])?;
+    let mut claimed_task_ids = Vec::new();
+    let mut starts = Vec::new();
+    let mut reserved = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let task_id: String = row.get(0)?;
+        if row.get::<_, String>(1)? == "claimed" {
+            reserved.insert(task_id.clone());
+            claimed_task_ids.push(task_id);
+        } else if eligible.contains(&task_id) {
+            reserved.insert(task_id.clone());
+            starts.push(OpsPreviewStart {
+                task_id,
+                adapter_id: row
+                    .get::<_, Option<String>>(2)?
+                    .unwrap_or_else(|| request.adapter_id.clone()),
+            });
+        }
+    }
+    let mut waiting_task_ids = Vec::new();
+    for task_id in eligible {
+        if !reserved.insert(task_id.clone()) {
+            continue;
+        }
+        if starts.len() + claimed_task_ids.len() < usize::from(limit) {
+            starts.push(OpsPreviewStart {
+                task_id,
+                adapter_id: adapter.clone(),
+            });
+        } else {
+            waiting_task_ids.push(task_id);
+        }
+    }
+    Ok(OpsSchedulerPreview {
+        concurrency_limit: limit,
+        claimed_task_ids,
+        starts,
+        waiting_task_ids,
+    })
+}
+
 pub(crate) fn tick_ops_scheduler(db: &Connection) -> Result<Vec<OpsTaskLease>> {
     expire_ops_leases(db)?;
     let mut statement = db.prepare(
@@ -511,7 +668,7 @@ fn release_ineligible_pending_leases(
     project_id: &str,
     state: &Value,
 ) -> Result<()> {
-    let eligible = eligible_task_ids(state);
+    let eligible: HashSet<_> = eligible_task_ids(state).into_iter().collect();
     let stale_lease_ids = {
         let mut statement = db.prepare(
             "SELECT id, task_id FROM ops_task_leases
@@ -541,7 +698,7 @@ fn release_ineligible_pending_leases(
     Ok(())
 }
 
-fn eligible_task_ids(state: &Value) -> HashSet<String> {
+fn eligible_task_ids(state: &Value) -> Vec<String> {
     let current_time = now();
     let columns = state
         .get("columns")
@@ -642,19 +799,7 @@ fn eligible_task_ids(state: &Value) -> HashSet<String> {
 }
 
 fn next_task_id(db: &Connection, project_id: &str, state: &Value) -> Result<Option<String>> {
-    let eligible = eligible_task_ids(state);
-    let cards = state
-        .get("cards")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    for card in cards {
-        let Some(task_id) = card.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if !eligible.contains(task_id) {
-            continue;
-        }
+    for task_id in eligible_task_ids(state) {
         let leased: bool = db.query_row(
             "SELECT EXISTS(
                SELECT 1 FROM ops_task_leases
@@ -665,11 +810,19 @@ fn next_task_id(db: &Connection, project_id: &str, state: &Value) -> Result<Opti
             |row| row.get(0),
         )?;
         if !leased {
-            return Ok(Some(task_id.to_string()));
+            return Ok(Some(task_id));
         }
     }
     Ok(None)
 }
+
+const LEASE_HAS_LIVE_SESSION: &str = "EXISTS (
+             SELECT 1 FROM nodes n
+             JOIN sessions s ON s.node_id = n.id
+             WHERE n.canvas_id = ops_task_leases.canvas_id
+               AND json_extract(n.data_json, '$.schedulerLeaseId') = ops_task_leases.id
+               AND s.status = 'running'
+           )";
 
 /// Keeps a claimed lease alive while the agent pane it started still has a running
 /// session. The pane records its lease as `schedulerLeaseId` in its node data.
@@ -681,15 +834,11 @@ fn next_task_id(db: &Connection, project_id: &str, state: &Value) -> Result<Opti
 /// decides whether a lease's work is still alive.
 fn extend_leases_with_live_sessions(db: &Connection) -> Result<()> {
     db.execute(
-        "UPDATE ops_task_leases SET expires_at = ?1
+        &format!(
+            "UPDATE ops_task_leases SET expires_at = ?1
          WHERE state = 'claimed'
-           AND EXISTS (
-             SELECT 1 FROM nodes n
-             JOIN sessions s ON s.node_id = n.id
-             WHERE n.canvas_id = ops_task_leases.canvas_id
-               AND json_extract(n.data_json, '$.schedulerLeaseId') = ops_task_leases.id
-               AND s.status = 'running'
-           )",
+           AND {LEASE_HAS_LIVE_SESSION}"
+        ),
         params![timestamp_after(CLAIMED_LEASE_SECONDS)],
     )?;
     Ok(())

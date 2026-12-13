@@ -56,6 +56,11 @@ customizable in **Settings → Shortcuts**.
 
 ## Session recovery
 
+Search saved output in **History → Sessions**. Select a result to open the
+highlighted match with surrounding output, even while the session is running.
+Load earlier or later output to expand the context. Clear the search and select
+a running session to return to its live pane.
+
 The Rust core owns PTYs, transcripts, and durable canvas state. A WebView reload
 reconnects to the existing core and live sessions. A full app restart restores
 the saved workspace and session history; processes that no longer exist are
