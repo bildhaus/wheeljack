@@ -65,20 +65,95 @@ contracts, migrations, generated files, or release metadata.
   the status projection is available when you need it.
 - **Spec** keeps PRD and TDD context close to the tasks derived from them.
 
+Choose **Preview run** in **Run** or **Plan** to see occupied slots, which
+tasks can start together, their preferred agents and fallback providers,
+and why other tasks are waiting. Opening the preview starts no agents.
+
+Pause **Autonomous pickup** to edit the preview. Changes save as you go.
+
+- Set **New starts** to adjust concurrency. Running agents keep their slots.
+- Choose a ready coding agent for a task, or select **Automatic** to restore
+  the suggested specialist and scheduler defaults. A pinned agent won't
+  silently switch providers if it becomes unavailable.
+- **File overlap** compares declared paths across the next batch and work in
+  progress. Choose **Run … after …** to add a hard dependency. This orders
+  the tasks without changing file ownership. To undo it, edit the task's
+  **Dependencies** in **Plan**.
+
+Enable pickup when the order and assignments look right.
+
 Agent coordination requests—messages, child tasks, and handoffs—flow through the
 configured autonomy policy and are recorded in history. Relationships are soft
 by default, so they share context without serializing work. Mark a relationship
 hard only when the downstream task truly cannot start first.
 
+## Inspect and compare runs
+
+Open **Run → Run history**. wheeljack groups overlapping task sessions in
+the current project into one run. A session that starts after all workers
+have stopped begins a new run. History comes from local session records
+and retained Plan events, including archived tasks.
+
+The timeline shows starts, handoffs, blockers, checks and exits. Under
+**Tasks and agents**, inspect current activity and open a live pane or a
+saved transcript. Declared files come from the agents. For a live Git task,
+the drawer also checks the worktree every five seconds for uncommitted
+changes, including untracked paths. These changes can include earlier edits.
+
+Choose **Compare with** to compare outcomes, elapsed time and reported
+input and output tokens by task. Elapsed time spans the first start through
+the last exit or the present. Overlapping time counts once. **Partial**
+means only some sessions reported tokens. Subscription sessions can report
+tokens even when they have no API charges.
+
+**Replay** steps through saved events locally. Pause and drag the slider to
+inspect a step, or select **Latest** to return to the full timeline. Replay
+never starts a provider or changes files.
+
+To try another agent after a worker or local check fails, pause autonomous
+pickup. On the latest attempt, choose **Rerun task**, select a ready agent,
+then choose **Start rerun**. This starts a new provider session with the
+current task contract, handoff and existing edits. It can consume provider
+credits. The earlier transcript stays available. The agent choice applies
+to this attempt only.
+
+## Recover a stopped worker
+
+When a scheduled worker fails or disconnects, wheeljack queues a retry in
+the original pane. It validates the worktree and asks the provider to resume
+the saved session. The worker receives the task contract, last handoff,
+progress and recent local check results. Previous checks remain in task
+history and cannot approve new work.
+
+If the session can't resume or has unresolved prompts, wheeljack holds the
+task for review. Check the prompt queue in **Inbox** and the worker in **Run**.
+Use **Recover** to reconnect, or **Move to Ready** to release the assignment
+for a fresh start. The worktree stays in place.
+
 ## Report and reconcile
 
-Each worker is responsible for checking its own work and reporting the commands,
-evidence, risks, and outcome it produced. That report is durable task evidence;
-it does not automatically create a second verification or reviewer task.
+Workers report their checks, evidence, risks, and outcome. wheeljack displays
+these claims separately from the result of running the task's verification
+command locally.
+
+Open **Review evidence** to inspect the command and working directory, then
+choose **Run verification**. The command runs in your local shell. You can
+stop it or view its output. To let future tasks run the same command in this
+project until restart, select the auto-run option before launching it.
+Only enable this for trusted projects. A task can change what a script runs
+even when the command stays the same.
+
+For a Git task, the command must exit successfully on an unchanged worktree
+snapshot. wheeljack checks the committed tree again before integration. If
+the check fails, stops, or becomes stale, inspect the output, request a repair
+or rerun the check. For tasks requiring human acceptance, approval applies
+only to that verified run. A replacement commit needs a fresh check and approval.
 
 The reconciler then advances the result:
 
-- shared-checkout or no-change work can complete directly from the report;
+- shared-checkout work requires a successful local check, or explicit human
+  acceptance when there is no verification command. Shared tasks have no
+  isolated Git snapshot.
 - committed task-worktree changes are integrated idempotently into the opened
   project branch;
 - uncommitted source changes or integration conflicts are returned to a worker

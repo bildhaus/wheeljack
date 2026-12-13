@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) type SessionChunk = (u64, Vec<u8>);
-pub(crate) type SessionChunkPage = (Vec<SessionChunk>, usize);
+pub(crate) type SessionChunkPage = (Vec<SessionChunk>, usize, bool);
 
 pub(crate) fn load_session_history(
     db: &Connection,
@@ -67,6 +67,7 @@ pub(crate) fn load_session_chunk_page(
     db: &Connection,
     session_id: &str,
     before_seq: Option<u64>,
+    from_seq: Option<u64>,
     limit: usize,
 ) -> Result<SessionChunkPage> {
     let total = db.query_row(
@@ -74,23 +75,26 @@ pub(crate) fn load_session_chunk_page(
         params![session_id],
         |row| row.get::<_, usize>(0),
     )?;
-    let mut statement = db.prepare_cached(
+    let mut statement = db.prepare_cached(if from_seq.is_some() {
+        "SELECT seq, data FROM session_chunks
+         WHERE session_id = ?1 AND seq >= ?2
+         ORDER BY seq ASC, id ASC LIMIT ?3"
+    } else {
         "SELECT seq, data FROM session_chunks
          WHERE session_id = ?1 AND (?2 IS NULL OR seq < ?2)
-         ORDER BY seq DESC, id DESC
-         LIMIT ?3",
-    )?;
+         ORDER BY seq DESC, id DESC LIMIT ?3"
+    })?;
     let rows = statement.query_map(
-        params![
-            session_id,
-            before_seq.map(|value| value as i64),
-            limit as i64
-        ],
+        params![session_id, from_seq.or(before_seq), limit + 1],
         |row| Ok((row.get::<_, u64>(0)?, row.get::<_, Vec<u8>>(1)?)),
     )?;
     let mut chunks = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    chunks.reverse();
-    Ok((chunks, total))
+    let has_more = chunks.len() > limit;
+    chunks.truncate(limit);
+    if from_seq.is_none() {
+        chunks.reverse();
+    }
+    Ok((chunks, total, has_more))
 }
 
 pub(crate) fn load_session_preview(db: &Connection, session_id: &str) -> Result<String> {
@@ -168,133 +172,102 @@ pub(crate) fn search_session_history(
     db: &Connection,
     query: &str,
 ) -> Result<Vec<SessionSearchResultDto>> {
-    search_session_history_fts(db, query).or_else(|_| search_session_history_like(db, query))
-}
-
-fn search_session_history_fts(db: &Connection, query: &str) -> Result<Vec<SessionSearchResultDto>> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
+    let query = query.trim();
+    if query.is_empty() {
         return Ok(Vec::new());
     }
-    let fts_query = format!("\"{}\"", query.trim().replace('"', "\"\""));
-    let mut stmt = db.prepare(
-        "SELECT
-           s.id,
-           s.node_id,
-           COALESCE(NULLIF(s.node_title, ''), n.title, '') AS node_title,
-           s.adapter_id,
-           s.cwd,
-           s.status,
-           s.started_at,
-           session_chunks_fts.data
-         FROM session_chunks_fts
-         JOIN session_chunks c ON c.id = session_chunks_fts.rowid
-         JOIN sessions s ON s.id = c.session_id
-         LEFT JOIN nodes n ON n.id = s.node_id
-         WHERE session_chunks_fts MATCH ?1
-         ORDER BY COALESCE(s.started_at, s.created_at) DESC, c.seq ASC
-         LIMIT 200",
-    )?;
-    let rows = stmt.query_map(params![fts_query], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, Option<String>>(6)?,
-            row.get::<_, String>(7)?,
-        ))
-    })?;
-    let mut seen_sessions = HashSet::new();
-    let mut results = Vec::new();
-    for row in rows {
-        let (session_id, node_id, node_title, adapter_id, cwd, status, started_at, chunk) = row?;
-        if !seen_sessions.insert(session_id.clone()) {
-            continue;
-        }
-        let index = chunk.to_lowercase().find(&needle).unwrap_or(0);
-        results.push(SessionSearchResultDto {
-            session_id,
-            node_id,
-            node_title,
-            adapter_id,
-            cwd,
-            status,
-            started_at,
-            snippet: make_snippet(
-                &chunk,
-                nearest_char_boundary(&chunk, index),
-                query.trim().len(),
-            ),
-        });
-        if results.len() >= 50 {
-            break;
-        }
-    }
-    Ok(results)
+    search_chunks(db, query, true).or_else(|_| search_chunks(db, query, false))
 }
 
-fn search_session_history_like(
+fn search_chunks(
     db: &Connection,
     query: &str,
+    full_text: bool,
 ) -> Result<Vec<SessionSearchResultDto>> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut stmt = db.prepare(
-        "SELECT
-           s.id,
-           s.node_id,
-           COALESCE(NULLIF(s.node_title, ''), n.title, '') AS node_title,
-           s.adapter_id,
-           s.cwd,
-           s.status,
-           s.started_at,
-           c.data
-         FROM session_chunks c
+    // FTS tokenization folds accents and punctuation. Mark its actual span instead
+    // of looking for the literal query, which could match a different word.
+    let marker = Uuid::now_v7().to_string();
+    let (data, source, predicate) = if full_text {
+        (
+            "highlight(session_chunks_fts, 1, ?2, ?2)",
+            "session_chunks_fts JOIN session_chunks c ON c.id = session_chunks_fts.rowid",
+            "session_chunks_fts MATCH ?1",
+        )
+    } else {
+        (
+            "c.data",
+            "session_chunks c",
+            "instr(lower(CAST(c.data AS TEXT)), lower(?1)) > 0",
+        )
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT s.id, s.node_id, COALESCE(NULLIF(s.node_title, ''), n.title, ''),
+                s.adapter_id, s.cwd, s.status, s.started_at, c.seq, {data}
+         FROM {source}
          JOIN sessions s ON s.id = c.session_id
          LEFT JOIN nodes n ON n.id = s.node_id
-         WHERE lower(CAST(c.data AS TEXT)) LIKE '%' || ?1 || '%'
+         WHERE {predicate}
          ORDER BY COALESCE(s.started_at, s.created_at) DESC, c.seq ASC
-         LIMIT 200",
-    )?;
-    let rows = stmt.query_map(params![needle], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, Option<String>>(6)?,
-            row.get::<_, Vec<u8>>(7)?,
-        ))
-    })?;
+         LIMIT 200"
+    ))?;
+    let mut rows = if full_text {
+        let phrase = format!("\"{}\"", query.replace('"', "\"\""));
+        stmt.query(params![phrase, marker])?
+    } else {
+        stmt.query([query])?
+    };
     let mut seen_sessions = HashSet::new();
     let mut results = Vec::new();
-    for row in rows {
-        let (session_id, node_id, node_title, adapter_id, cwd, status, started_at, data) = row?;
-        if !seen_sessions.insert(session_id.clone()) {
+    while let Some(row) = rows.next()? {
+        let session_id: String = row.get(0)?;
+        if seen_sessions.contains(&session_id) {
             continue;
         }
-        let chunk = String::from_utf8_lossy(&data).to_string();
-        let index = chunk.to_lowercase().find(&needle).unwrap_or(0);
+        let adapter_id: String = row.get(3)?;
+        let mut chunk = if full_text {
+            row.get::<_, String>(8)?
+        } else {
+            String::from_utf8_lossy(&row.get::<_, Vec<u8>>(8)?).into_owned()
+        };
+        if adapter_id == "generic-shell" {
+            let Some(visible) = visible_terminal_transcript_chunk(&chunk) else {
+                continue;
+            };
+            // A hit inside the hidden header can interrupt recognition of the header.
+            if full_text && contains_coordination_prompt_text(&visible.replace(&marker, "")) {
+                continue;
+            }
+            chunk = visible;
+        }
+        let (index, length) = if full_text {
+            let Some((prefix, rest)) = chunk.split_once(&marker) else {
+                continue;
+            };
+            let Some((hit, _)) = rest.split_once(&marker) else {
+                continue;
+            };
+            let span = (prefix.len(), hit.len());
+            chunk = chunk.replace(&marker, "");
+            span
+        } else {
+            let Some(index) = chunk.to_ascii_lowercase().find(&query.to_ascii_lowercase()) else {
+                continue;
+            };
+            (index, query.len())
+        };
+        seen_sessions.insert(session_id.clone());
         results.push(SessionSearchResultDto {
             session_id,
-            node_id,
-            node_title,
+            node_id: row.get(1)?,
+            node_title: row.get(2)?,
             adapter_id,
-            cwd,
-            status,
-            started_at,
-            snippet: make_snippet(
-                &chunk,
-                nearest_char_boundary(&chunk, index),
-                query.trim().len(),
-            ),
+            cwd: row.get(4)?,
+            status: row.get(5)?,
+            started_at: row.get(6)?,
+            match_seq: row.get(7)?,
+            match_offset: chunk[..index].encode_utf16().count(),
+            match_text: chunk[index..index + length].to_string(),
+            snippet: make_snippet(&chunk, index, length),
         });
         if results.len() >= 50 {
             break;
@@ -327,12 +300,4 @@ fn make_snippet(value: &str, byte_index: usize, query_len: usize) -> String {
         .map(|(index, _)| index)
         .unwrap_or(value.len());
     trim_preview(&value[start..end], 300)
-}
-
-fn nearest_char_boundary(value: &str, mut index: usize) -> usize {
-    index = index.min(value.len());
-    while index > 0 && !value.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
 }

@@ -3,8 +3,16 @@ use super::*;
 const MAX_DIFF_BYTES: usize = 200_000;
 
 pub(crate) fn read_git_status(path: &Path, include_worktrees: bool) -> GitStatusDto {
+    read_git_status_options(path, include_worktrees, false)
+}
+
+pub(crate) fn read_git_status_options(
+    path: &Path,
+    include_worktrees: bool,
+    include_untracked: bool,
+) -> GitStatusDto {
     let path_exists = path.exists();
-    let Some(status_output) = read_git_status_porcelain(path, false) else {
+    let Some(status_output) = read_git_status_porcelain(path, include_untracked) else {
         return GitStatusDto {
             is_repo: false,
             path_exists,
@@ -99,7 +107,7 @@ pub(crate) fn read_git_diff(path: &Path) -> Result<GitDiffDto> {
 }
 
 fn read_git_status_porcelain(path: &Path, include_untracked: bool) -> Option<String> {
-    // ponytail: keep the normal UI scan cheap; destructive worktree removal opts into untracked files.
+    // Keep normal UI scans cheap. Live task inspection and removal include new files.
     git_command()
         .arg("-C")
         .arg(path)
@@ -1060,6 +1068,7 @@ pub(crate) fn integrate_git_worktree(
     source_path: &Path,
     expected_branch: &str,
     base_commit: &str,
+    expected_snapshot_id: &str,
 ) -> Result<GitWorktreeIntegrateResult> {
     let worktrees = read_worktrees(target_path);
     let source = worktrees
@@ -1159,6 +1168,22 @@ pub(crate) fn integrate_git_worktree(
             previous_target_head.clone(),
             Vec::new(),
             "The worker must commit or otherwise resolve its remaining task changes.",
+        ));
+    }
+    // Bind the check to the immutable commit used to enumerate the cherry-picks.
+    let tree = git_command()
+        .arg("-C")
+        .arg(source_path)
+        .args(["rev-parse", "--verify", &format!("{source_head}^{{tree}}")])
+        .output()?;
+    if !tree.status.success()
+        || String::from_utf8_lossy(&tree.stdout).trim() != expected_snapshot_id
+    {
+        return Ok(result(
+            "verification_stale",
+            previous_target_head.clone(),
+            Vec::new(),
+            "The task changed after verification. Run the check again.",
         ));
     }
     if worktree_path_is_dirty(target_path)? {

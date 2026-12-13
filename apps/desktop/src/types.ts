@@ -197,7 +197,7 @@ export type GitTaskWorkspacesCleanupResult = Wire.GitTaskWorkspacesCleanupResult
 
 export type GitWorktreeReview = Wire.GitWorktreeReviewResult;
 
-export type GitWorktreeIntegrate = Narrow<Wire.GitWorktreeIntegrateResult, { status: "integrated" | "empty" | "source_dirty" | "target_dirty" | "conflict" | "orphaned_source" }>;
+export type GitWorktreeIntegrate = Narrow<Wire.GitWorktreeIntegrateResult, { status: "integrated" | "empty" | "source_dirty" | "target_dirty" | "conflict" | "orphaned_source" | "verification_stale" }>;
 
 export interface OpsReviewEvidence {
   scope: "task" | "shared";
@@ -258,6 +258,8 @@ export interface OpsCard {
   taskLane?: OpsTaskLane;
   runProgress?: OpsRunProgress;
   steeringDirective?: OpsSteeringDirective;
+  workerCheckpoint?: { nodeId: string; sessionId: string; adapterId: string };
+  workerAdapterId?: string;
   workerSpecialist?: AgentSpecialistSuggestion;
   reviewerSpecialist?: AgentSpecialistSuggestion;
 }
@@ -277,7 +279,7 @@ export interface OpsTaskReconciliation {
   attempts: number;
   message: string;
   updatedAt: string;
-  reason?: "source_dirty" | "target_dirty" | "conflict" | "closed_before_integration" | "legacy_recovery" | "error";
+  reason?: "source_dirty" | "target_dirty" | "conflict" | "closed_before_integration" | "verification" | "legacy_recovery" | "error";
   sourceHead?: string;
   targetHead?: string;
 }
@@ -317,6 +319,7 @@ export interface OpsApprovalAttempt {
 }
 
 export interface OpsVerificationRun {
+  humanAcceptedAt?: string;
   sessionId: string;
   command: string;
   worktreePath: string;

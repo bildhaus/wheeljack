@@ -220,6 +220,12 @@ describe("FloorSurface", () => {
   test("shows autonomous reconciliation as live work without inventing an agent", async () => {
     const user = userEvent.setup();
     const reconciling = card("reconciling-task", "review", {
+      report: { status: "reported", summary: "Ready", checks: ["bun test — failed"], risks: [], evidence: "Committed.", reportedAt: "2026-08-19T09:57:00Z" },
+      verificationRun: {
+        sessionId: "run", command: "bun test", cwd: "/repo", worktreePath: "", baseCommit: "",
+        status: "passed", exitCode: 0, startedAt: "2026-08-19T09:58:00Z",
+      },
+      verificationCommand: "bun test",
       reconciliation: {
         status: "running",
         attempts: 1,
@@ -237,6 +243,10 @@ describe("FloorSurface", () => {
 
     await user.click(screen.getByRole("button", { name: /reconciling-task.*Converging task changes/ }));
     expect(container.querySelector('.wj-floor-docked-inspector[data-card-id="reconciling-task"]')).toBeTruthy();
+    expect(screen.getByText("Worker-reported checks")).toBeTruthy();
+    expect(screen.getByText("bun test — failed").closest("[data-passed]")).toBeNull();
+    expect(screen.getByText("Last local run")).toBeTruthy();
+    expect(screen.getByText("Passed")).toBeTruthy();
   });
 
   test("times live work from the current agent run instead of the task's original start", () => {

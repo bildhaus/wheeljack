@@ -2112,6 +2112,12 @@ impl Core {
         )?)?)
     }
 
+    fn ops_run_history(&self, request: ProjectIdRequest) -> Result<Vec<OpsRunSession>> {
+        let project_id = required_field(&request.project_id, "projectId")?;
+        let db = self.lock_db()?;
+        load_ops_run_history(&db, project_id)
+    }
+
     fn ops_scheduler_configure(
         &self,
         request: OpsSchedulerConfigureRequest,
@@ -2141,6 +2147,14 @@ impl Core {
             concurrency_limit,
             adapter_id,
         )
+    }
+
+    fn ops_scheduler_preview(
+        &self,
+        request: OpsSchedulerPreviewRequest,
+    ) -> Result<OpsSchedulerPreview> {
+        let db = self.lock_db()?;
+        preview_ops_scheduler(&db, request)
     }
 
     fn ops_scheduler_status(
@@ -2189,9 +2203,10 @@ impl Core {
 
     fn git_status(&self, request: GitStatusRequest) -> Result<GitStatusDto> {
         let path = required_field(&request.path, "path")?;
-        Ok(read_git_status(
+        Ok(git::read_git_status_options(
             &expand_home_path(path),
             request.include_worktrees,
+            request.include_untracked,
         ))
     }
 
@@ -2422,6 +2437,7 @@ impl Core {
             &source_path,
             expected_branch,
             &req.base_commit,
+            &req.expected_snapshot_id,
         )?)?)
     }
 
@@ -4378,6 +4394,7 @@ impl Core {
                         "resumeCursor": resume_cursor,
                         "canvasId": req.canvas_id,
                         "taskId": req.task_id,
+                        "taskTitle": req.task_title,
                         "parentSessionId": req.parent_session_id,
                         "autonomyDepth": req.autonomy_depth,
                         "intent": req.intent,
@@ -5217,24 +5234,17 @@ impl Core {
         request: SessionTranscriptPageRequest,
     ) -> Result<SessionTranscriptPageDto> {
         let session_id = required_field(&request.session_id, "sessionId")?;
-        let before_seq = request.before_seq;
+        if request.before_seq.is_some() && request.from_seq.is_some() {
+            bail!("Choose either beforeSeq or fromSeq");
+        }
         let limit = request.limit.unwrap_or(250).clamp(1, 500) as usize;
         let visible = request.visible;
         let db = self.lock_db()?;
-        let (chunks, total_chunk_count) =
-            load_session_chunk_page(&db, session_id, before_seq, limit)?;
+        let (chunks, total_chunk_count, has_more) =
+            load_session_chunk_page(&db, session_id, request.before_seq, request.from_seq, limit)?;
         let start_seq = chunks.first().map(|(seq, _)| *seq);
         let end_seq = chunks.last().map(|(seq, _)| *seq);
         let text = decode_session_chunk_page(&chunks, visible);
-        let has_more = if let Some(start) = start_seq {
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_chunks WHERE session_id = ?1 AND seq < ?2)",
-                params![session_id, start as i64],
-                |row| row.get::<_, bool>(0),
-            )?
-        } else {
-            false
-        };
         Ok(SessionTranscriptPageDto {
             session_id: session_id.to_string(),
             text,

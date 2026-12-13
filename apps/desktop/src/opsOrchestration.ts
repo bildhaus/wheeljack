@@ -1,3 +1,4 @@
+import { specialistSuggestion } from "./bots";
 import { defaultKanbanColumns, defaultOpsState } from "./state/opsStore";
 import type {
   GitStatus,
@@ -125,6 +126,14 @@ function parseOpsTaskLane(value: unknown): OpsCard["taskLane"] {
   };
 }
 
+function parseWorkerCheckpoint(value: unknown): OpsCard["workerCheckpoint"] {
+  if (!value || typeof value !== "object") return undefined;
+  const { nodeId, sessionId, adapterId } = value as Record<string, unknown>;
+  if (typeof nodeId === "string" && nodeId && typeof sessionId === "string" && sessionId && typeof adapterId === "string" && adapterId) {
+    return { nodeId, sessionId, adapterId };
+  }
+}
+
 function parseOpsVerificationRun(value: unknown): OpsCard["verificationRun"] {
   if (!value || typeof value !== "object") return undefined;
   const run = value as Record<string, unknown>;
@@ -145,6 +154,7 @@ function parseOpsVerificationRun(value: unknown): OpsCard["verificationRun"] {
     baseCommit: run.baseCommit,
     status: run.status as NonNullable<OpsCard["verificationRun"]>["status"],
     startedAt: run.startedAt,
+    humanAcceptedAt: typeof run.humanAcceptedAt === "string" ? run.humanAcceptedAt : undefined,
     endedAt: typeof run.endedAt === "string" ? run.endedAt : undefined,
     exitCode: typeof run.exitCode === "number" ? run.exitCode : undefined,
     snapshotId: typeof run.snapshotId === "string" ? run.snapshotId : undefined,
@@ -190,7 +200,7 @@ function parseOpsTaskReconciliation(value: unknown): OpsCard["reconciliation"] {
     || typeof reconciliation.updatedAt !== "string"
   ) return undefined;
   const recoveredRunning = reconciliation.status === "running";
-  const reason = ["source_dirty", "target_dirty", "conflict", "closed_before_integration", "legacy_recovery", "error"].includes(String(reconciliation.reason))
+  const reason = ["source_dirty", "target_dirty", "conflict", "closed_before_integration", "verification", "legacy_recovery", "error"].includes(String(reconciliation.reason))
     ? reconciliation.reason as NonNullable<OpsCard["reconciliation"]>["reason"]
     : undefined;
   return {
@@ -359,6 +369,9 @@ function parseOpsCards(value: unknown): OpsCard[] {
         ? item.reviewPolicy as "human" | "agent" | "either"
         : "agent",
       taskLane: parseOpsTaskLane(item.taskLane),
+      workerCheckpoint: parseWorkerCheckpoint(item.workerCheckpoint),
+      workerAdapterId: typeof item.workerAdapterId === "string" ? item.workerAdapterId : undefined,
+      workerSpecialist: specialistSuggestion(item.workerSpecialist),
     }];
   });
 }
@@ -550,6 +563,8 @@ export function mergeProjectDocuments(current: OpsState, documents: ProjectDocum
             retryAt: currentCard?.retryAt,
             reviewPolicy: currentCard?.reviewPolicy ?? card.reviewPolicy ?? "agent",
             taskLane: currentCard?.taskLane,
+            workerCheckpoint: currentCard?.workerCheckpoint,
+            workerAdapterId: currentCard?.workerAdapterId,
             workerSpecialist: currentCard?.workerSpecialist,
             reviewerSpecialist: currentCard?.reviewerSpecialist,
           };

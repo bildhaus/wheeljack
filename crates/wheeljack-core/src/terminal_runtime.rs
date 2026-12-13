@@ -706,6 +706,9 @@ pub(crate) struct StructuredAgentSpawnRequest {
     pub(crate) canvas_id: Option<String>,
     #[serde(default)]
     pub(crate) task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub(crate) task_title: Option<String>,
     #[serde(default)]
     pub(crate) parent_session_id: Option<String>,
     #[serde(default)]

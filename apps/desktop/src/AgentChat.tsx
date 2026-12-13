@@ -793,6 +793,21 @@ function AgentChatComponent({
       setSubmitting(false);
     }
   };
+  const showComposer = runtime.status !== "failed" && !interaction;
+  const promptQueue = (runtime.promptDeliveries?.length ?? 0) > 0 && <div
+    className={showComposer ? "chat-prompt-queue" : "chat-prompt-queue chat-recovery-card"}
+    role="group" aria-label="Prompt queue" tabIndex={-1}
+  >
+    {runtime.promptDeliveries?.map((delivery) => <div key={delivery.id} data-state={delivery.state}>
+      <span><strong>#{delivery.seq}</strong> {delivery.state === "dispatching" ? "Sending…" : delivery.state}</span>
+      <small>{delivery.errorMessage ?? delivery.payload?.historyText ?? "Queued prompt"}</small>
+      <div>
+        {["failed", "indeterminate", "blocked"].includes(delivery.state) && <Button type="button" size="xs" variant="ghost" disabled={Boolean(deliveryPendingId)} onClick={() => void mutateDelivery(delivery, "retry")}>Retry</Button>}
+        {showComposer && ["queued", "failed", "blocked"].includes(delivery.state) && <Button type="button" size="xs" variant="ghost" disabled={Boolean(deliveryPendingId || (editingDeliveryId && editingDeliveryId !== delivery.id))} onClick={() => beginPromptEdit(delivery)}>Edit</Button>}
+        {["queued", "failed", "indeterminate", "blocked"].includes(delivery.state) && <Button type="button" size="xs" variant="ghost" disabled={Boolean(deliveryPendingId)} onClick={() => void mutateDelivery(delivery, "cancel")}>{deliveryPendingId === delivery.id ? "Working…" : delivery.state === "indeterminate" ? "Don't resend" : "Cancel"}</Button>}
+      </div>
+    </div>)}
+  </div>;
   return (
     <div className="chat" data-turn-state={runtime.status}>
       <MessageScrollerProvider key={runtime.nodeId} autoScroll defaultScrollPosition={composition.followLatest ? "end" : "start"}>
@@ -880,7 +895,8 @@ function AgentChatComponent({
           ]}
         />
       )}
-      {runtime.status !== "failed" && !interaction && <form
+      {!showComposer && promptQueue}
+      {showComposer && <form
         ref={composerRef}
         className="chat-composer"
         data-drag-active={dragActive || undefined}
@@ -917,17 +933,7 @@ function AgentChatComponent({
           }
         }}
       >
-        {(runtime.promptDeliveries?.length ?? 0) > 0 && <div className="chat-prompt-queue" aria-label="Prompt queue">
-          {runtime.promptDeliveries?.map((delivery) => <div key={delivery.id} data-state={delivery.state}>
-            <span><strong>#{delivery.seq}</strong> {delivery.state === "dispatching" ? "Sending…" : delivery.state}</span>
-            <small>{delivery.errorMessage ?? delivery.payload?.historyText ?? "Queued prompt"}</small>
-            <div>
-              {["failed", "indeterminate", "blocked"].includes(delivery.state) && <Button type="button" size="xs" variant="ghost" disabled={Boolean(deliveryPendingId)} onClick={() => void mutateDelivery(delivery, "retry")}>Retry</Button>}
-              {["queued", "failed", "blocked"].includes(delivery.state) && <Button type="button" size="xs" variant="ghost" disabled={Boolean(deliveryPendingId || (editingDeliveryId && editingDeliveryId !== delivery.id))} onClick={() => beginPromptEdit(delivery)}>Edit</Button>}
-              {["queued", "failed", "indeterminate", "blocked"].includes(delivery.state) && <Button type="button" size="xs" variant="ghost" disabled={Boolean(deliveryPendingId)} onClick={() => void mutateDelivery(delivery, "cancel")}>{deliveryPendingId === delivery.id ? "Working…" : delivery.state === "indeterminate" ? "Don't resend" : "Cancel"}</Button>}
-            </div>
-          </div>)}
-        </div>}
+        {promptQueue}
         {attachments.length > 0 && <div className="chat-composer-attachments">{attachments.map((attachment) => (
           <ChatImage key={attachment.path} attachment={attachment} projectRoot={projectRoot} compact onRemove={() => setAttachments((current) => current.filter((item) => item.path !== attachment.path))} />
         ))}</div>}

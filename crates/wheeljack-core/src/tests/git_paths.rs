@@ -107,9 +107,15 @@ fn git_status_and_worktree_roundtrip() {
         "command": "git_status",
         "payload": { "path": repo }
     });
+    fs::write(repo.join("draft.txt"), "partial work").unwrap();
     let status: Value = serde_json::from_str(&core.call_json(&status_request.to_string())).unwrap();
     assert_eq!(status["payload"]["isRepo"], true);
     assert_eq!(status["payload"]["dirty"], false);
+    let mut live = status_request.clone();
+    live["payload"]["includeUntracked"] = json!(true);
+    let scan: Value = serde_json::from_str(&core.call_json(&live.to_string())).unwrap();
+    assert_eq!(scan["payload"]["changedFiles"], json!(["?? draft.txt"]));
+    fs::remove_file(repo.join("draft.txt")).unwrap();
 
     fs::write(repo.join("README.md"), "native git changed").unwrap();
     let dirty: Value = serde_json::from_str(&core.call_json(&status_request.to_string())).unwrap();
@@ -955,10 +961,18 @@ fn git_worktree_integrate_is_idempotent_and_preserves_dirty_targets() {
                 "projectPath": repo,
                 "worktreePath": worktree,
                 "expectedBranch": branch,
-                "baseCommit": base_commit
+                "baseCommit": base_commit,
+                "expectedSnapshotId": git_text(&repo, ["rev-parse", &format!("{branch}^{{tree}}")])
             }}
         })
     };
+    let mut stale = request();
+    stale["payload"]["req"]["expectedSnapshotId"] =
+        json!(git_text(&repo, ["rev-parse", "HEAD^{tree}"]));
+    let rejected: Value = serde_json::from_str(&core.call_json(&stale.to_string())).unwrap();
+    assert_eq!(rejected["payload"]["status"], "verification_stale");
+    assert_eq!(git_text(&repo, ["rev-parse", "HEAD"]), base_commit);
+    assert!(!repo.join("feature.txt").exists());
     let integrated: Value = serde_json::from_str(&core.call_json(&request().to_string())).unwrap();
     assert_eq!(integrated["ok"], true);
     assert_eq!(integrated["payload"]["status"], "integrated");
@@ -1076,7 +1090,8 @@ fn git_worktree_integrate_rolls_back_conflicts() {
                     "projectPath": repo,
                     "worktreePath": worktree,
                     "expectedBranch": branch,
-                    "baseCommit": base_commit
+                    "baseCommit": base_commit,
+                    "expectedSnapshotId": git_text(&worktree, ["rev-parse", "HEAD^{tree}"])
                 }}
             })
             .to_string(),

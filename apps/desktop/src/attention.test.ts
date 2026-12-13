@@ -1,4 +1,5 @@
 import { deriveAttention, needsAttention, pendingAgentInteraction } from "./attention";
+import { promptDelivery } from "./testFixtures";
 import type { ActivityEvent, OpsState, PaneRuntime } from "./types";
 
 const runtime = (nodeId: string, status: string): PaneRuntime => ({
@@ -136,6 +137,13 @@ test("keeps concurrent interactions visible across recorded responses", () => {
   ])).toEqual(previous);
 });
 
+test("a queued follow-up does not hide the current question before delivery", () => {
+  const question = { id: "first", role: "system", kind: "question", text: "Branch?" };
+  const followUp = { id: "next", role: "user", kind: "message", text: "Test the build" };
+  expect(pendingAgentInteraction([question, { ...followUp, deliveryState: "queued" }])).toBe(question);
+  expect(pendingAgentInteraction([question, { ...followUp, deliveryState: "delivered" }])).toBeUndefined();
+});
+
 test("keeps the owning session on historical pane attention", () => {
   const items = deriveAttention({
     runtimes: [],
@@ -171,4 +179,57 @@ test("uses a durable label for unassigned runtime attention", () => {
 
   expect(items[0]?.title).toBe("Atlas");
   expect(items[0]?.title).not.toContain("node-internal");
+});
+
+test.each(["failed", "blocked", "indeterminate"] as const)("surfaces a %s prompt until resolved, separately from the task", (state) => {
+  const agent = runtime("node-1", "running");
+  const first = promptDelivery({
+    id: "one", sessionId: agent.sessionId, seq: 1, mode: "next", state,
+    revision: 1, attempts: 1, createdAt: "", updatedAt: "2026-08-28T00:00:01Z",
+  });
+  const next = { ...first, id: "two", seq: 2, state: "queued" as const };
+  agent.promptDeliveries = [first, next];
+  const derive = () => deriveAttention({ runtimes: [agent], activity: [], opsState: { ...opsState, cards: [opsState.cards[0]] } });
+  expect(derive()).toMatchObject([{
+    title: "Fix streaming",
+    detail: expect.stringContaining("1 waiting"),
+    sources: ["queue"],
+    target: { kind: "pane", nodeId: agent.nodeId, sessionId: agent.sessionId },
+  }]);
+  agent.promptDeliveries = [next];
+  expect(derive()).toEqual([]);
+});
+
+test("shows only unfinished tasks waiting on hard dependencies", () => {
+  const task = opsState.cards[0];
+  const waiting = { ...task, id: "waiting", title: "Publish", columnId: "queued", assigneeIds: [], dependencyIds: [task.id] };
+  const cards = [{ ...task, id: "previous", title: "Previous task", columnId: "done" }, task, waiting,
+    { ...waiting, id: "done", title: "Finished", columnId: "done" },
+    { ...waiting, id: "soft", title: "Optional", dependencyKinds: { [task.id]: "soft" as const } },
+  ];
+  const items = deriveAttention({ runtimes: [runtime("node-1", "needs_input")], activity: [], opsState: { ...opsState, cards } });
+  expect(items).toHaveLength(1);
+  expect(items[0].waitingTasks).toEqual(["Publish"]);
+});
+
+test("restored queues keep separate destinations after live session IDs are cleared", () => {
+  const agents = ["one", "two"].map((id) => {
+    const agent = runtime(id, "disconnected");
+    const first = promptDelivery({
+      id, sessionId: agent.sessionId, seq: 1, mode: "next", state: "indeterminate",
+      revision: 1, attempts: 1, createdAt: "", updatedAt: "",
+    });
+    agent.sessionId = "";
+    agent.promptDeliveries = [first, { ...first, id: id + "-next", seq: 2, state: "blocked" }];
+    return agent;
+  });
+  const queues = deriveAttention({ runtimes: agents, activity: [], opsState })
+    .filter((item) => item.sources.includes("queue"));
+  expect(queues).toHaveLength(2);
+  for (const agent of agents) {
+    expect(queues.find((item) => item.runtimeNodeId === agent.nodeId)).toMatchObject({
+      target: { kind: "pane", nodeId: agent.nodeId, sessionId: agent.historySessionId },
+      detail: expect.stringContaining("1 waiting"),
+    });
+  }
 });

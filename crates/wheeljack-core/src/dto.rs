@@ -714,6 +714,10 @@ pub struct SessionSearchResultDto {
     pub status: String,
     pub started_at: Option<String>,
     pub snippet: String,
+    pub match_seq: u64,
+    // UTF-16 offset within the decoded chunk.
+    pub match_offset: usize,
+    pub match_text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -863,6 +867,7 @@ pub struct GitWorktreeReviewResult {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct GitWorktreeIntegrateRequest {
+    pub expected_snapshot_id: String,
     pub project_path: String,
     pub worktree_path: String,
     pub expected_branch: String,
@@ -1209,6 +1214,9 @@ pub struct GitStatusRequest {
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub include_worktrees: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub include_untracked: bool,
 }
 
 /// The payload of a command that takes no arguments.
@@ -1377,6 +1385,10 @@ pub struct SessionTranscriptPageRequest {
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub visible: bool,
+    // Read forward from this sequence (inclusive). hasMore then refers to later output.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub from_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1400,6 +1412,17 @@ pub struct OpsSchedulerConfigureRequest {
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub adapter_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OpsSchedulerPreviewRequest {
+    pub project_id: String,
+    pub concurrency_limit: u8,
+    pub adapter_id: String,
+    #[cfg_attr(test, ts(type = "Record<string, unknown>"))]
+    pub state: Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]

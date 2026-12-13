@@ -27,6 +27,7 @@ import {
   opsReviewVerdict,
   opsResolveFileConflict,
   opsVerificationContractIssues,
+  opsVerificationPassed,
   opsVerificationProgress,
   opsVerificationApproval,
   opsVerificationCompletion,
@@ -368,6 +369,23 @@ describe("ops presence", () => {
       },
     };
 
+    const reported = { ...review, report: { status: "reported" as const, summary: "Done", evidence: "", checks: ["bun run test — failed"], risks: [], reportedAt: "2026-08-03T09:59:00Z" } };
+    const unverified = { ...reported, verificationRun: undefined };
+    expect(opsVerificationProgress(unverified, false).checks[1].passed).toBe(false);
+    expect(opsVerificationPassed(unverified, "snapshot-1")).toBe(false);
+    expect(opsVerificationPassed(reported, "snapshot-1")).toBe(true);
+    expect(opsVerificationPassed(reported, "snapshot-2")).toBe(false);
+    const integrated: OpsCard = {
+      ...reported,
+      taskLane: { ...reported.taskLane!, closedAt: "2026-08-03T10:02:00Z" },
+      reconciliation: { status: "integrated", message: "Merged.", attempts: 1, updatedAt: "2026-08-03T10:02:00Z" },
+    };
+    expect(opsVerificationProgress(integrated, false).checks[1].passed).toBe(true);
+    expect(opsVerificationPassed(integrated, "snapshot-1")).toBe(false);
+    expect(opsVerificationPassed(reported)).toBe(false);
+    expect(opsVerificationPassed({ ...reported, verificationCommand: "other" }, "snapshot-1")).toBe(false);
+    expect(opsVerificationPassed({ ...reported, verificationRun: { ...review.verificationRun!, exitCode: 1 } }, "snapshot-1")).toBe(false);
+    expect(opsVerificationPassed({ ...reported, taskLane: undefined })).toBe(false);
     expect(opsVerificationApproval(review, false, "snapshot-1")).toEqual({ ready: true });
     expect(opsVerificationStaleReason({ ...review, verificationCommand: "bun run build" }, "snapshot-1")).toBe("Verification command changed");
     expect(opsVerificationStaleReason({ ...review, taskLane: { ...review.taskLane!, worktreePath: "C:\\other" } }, "snapshot-1")).toBe("Task worktree changed");
@@ -500,6 +518,7 @@ describe("ops presence", () => {
 
   it("keeps human override on shared checkouts only", () => {
     expect(opsCanCompleteWithOverride(card("shared", "review", []))).toBe(true);
+    expect(opsCanCompleteWithOverride({ ...card("shared", "review", []), verificationCommand: "bun test" })).toBe(false);
     expect(opsCanCompleteWithOverride({
       ...card("isolated", "review", []),
       taskLane: {
