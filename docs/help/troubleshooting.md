@@ -96,5 +96,6 @@ rollback contract.
 
 Include the wheeljack version, operating system, adapter and CLI version,
 reproduction steps, expected behavior, actual behavior, and the smallest safe
-diagnostic excerpt. Never attach credentials, tokens, private transcripts,
+diagnostic excerpt. **Copy diagnostics** in **Settings → Application**
+copies a report that includes recent failures; read it before you share it. Never attach credentials, tokens, private transcripts,
 project source, app databases, or full environment dumps.

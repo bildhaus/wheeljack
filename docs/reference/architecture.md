@@ -86,8 +86,8 @@ event channel.
 callers get a typed failure rather than a sentinel. Serialization failure in the core
 still returns well-formed JSON with `ok: false` — the transport never emits garbage.
 
-`Core::dispatch` in `crates/wheeljack-core/src/lib.rs` is the single entry point.
-It is a flat `match` grouped by command prefix:
+Every command is one line in `crates/wheeljack-core/src/typed_commands.rs`, grouped by
+prefix:
 
 | Prefix | Concern |
 | --- | --- |
@@ -95,7 +95,7 @@ It is a flat `match` grouped by command prefix:
 | `agent_structured_*`, `agent_protocol_parse`, `agent_models_list` | structured agent sessions |
 | `agent_control_*` | autonomy requests, authorization, audit trail |
 | `canvas_*` | canvases, nodes, layout |
-| `coordination_*`, `ops_*` | Plan board, task lanes, scheduler leases |
+| `coordination_*`, `ops_*` | Plan board, task lanes, autonomous work, local checks |
 | `session_*`, `terminal_*` | PTY sessions, transcripts, viewport |
 | `project_lifecycle_*` | trusted repo setup and preview processes |
 | `system_diagnostics_run` | native database, directory, and runtime checks |
@@ -121,21 +121,20 @@ as a `String` the core restricts to a few values. A field the core sends as `nul
 typed `T | null`, not `T | undefined`: convert at the boundary rather than widening
 shell-owned state.
 
-`callCore` is typed from the same file:
+`callCore` is typed from the same file. `CoreCommands` maps every command to its request
+and response types, so an unknown command, a misspelt field, or a wrong response type does
+not compile. One line in `typed_commands.rs` produces both the dispatch arm and the
+TypeScript signature:
 
-- `UntypedCoreCommand` is every command name `Core::dispatch` matches, so a misspelt
-  command does not compile.
-- `CoreCommands` maps each command declared in `typed_commands.rs` to its request and
-  response types. One line there produces both the dispatch arm and the TypeScript
-  signature:
+```rust
+"terminal_search" => terminal_search(TerminalSearchRequest) -> TerminalSearchResult;
+```
 
-  ```rust
-  "terminal_search" => terminal_search(TerminalSearchRequest) -> TerminalSearchResult;
-  ```
-
-Most commands are still untyped: they take a JSON payload and trust the caller's
-`callCore<T>`. Move a command over by giving its handler a request struct and a typed
-return value, deleting its arm from the untyped `match`, and adding the line above.
+To add a command, give its handler a request struct and a typed return value, then add its
+line. Requests and responses used by only one command live in `command_dto.rs`. A request
+that does not match its type fails with `invalid_request`; an error from the handler is
+`command_failed` unless the line names another code. Where the shell knows a response more
+narrowly than its wire type, say so once in `NarrowedResponses` in `src/core.ts`.
 
 ### Events — core to WebView
 
@@ -160,6 +159,9 @@ Event names currently emitted:
 | `terminal:frame` | a `TerminalFrame` for a session: full rows, or only the rows that changed |
 | `pty:exit` | a session ended; `payload.transient` distinguishes an attached-terminal detach from a process exit |
 | `agent:control` | an agent requested an autonomous action needing policy evaluation |
+| `ops:plan-changed` | the core saved a project's Plan; carries `projectId` and `revision` |
+| `ops:agent-started`, `ops:agent-closed` | the core opened or closed a task agent's pane; carries `projectId`, `canvasId`, `nodeId` |
+| `ops:scheduler-error` | autonomous work hit a problem; each distinct problem is reported once |
 | `updater:progress` | download progress |
 
 `terminal:frame` is the hot path, at up to one frame per session every 17 ms. The core
@@ -196,13 +198,23 @@ Shell ownership is split along runtime boundaries rather than concentrated entir
 | `state/terminalFrames.ts` | each pane's accumulated terminal screen, outside React |
 | `state/paneCommands.ts` | one-shot shell-to-pane commands such as "open find" |
 | `state/opsStore.ts` | current Plan/Ops document state |
+| `state/coreEvents.ts` | lets a surface follow core events without `App` relaying them |
 | `WorkspaceRuntimeSurface.tsx` | split layout, panes, and terminal/chat presentation; lazy-loaded by `App.tsx` |
 | `SettingsSurface.tsx`, `OpsSurface.tsx` | lazy-loaded settings and Plan/Run surfaces |
-| `opsOrchestration.ts` | pure Plan/Ops transitions, scheduling decisions, persistence projections, and conflict checks |
-| `App.tsx` | cross-boundary effects, core calls, and composition of the extracted owners |
+| `ShellPanels.tsx`, `AgentCreatorForm.tsx` | lazy-loaded panels: onboarding, the utility panel, transcript and review drawers, project customization, and the New agent form |
+| `opsOrchestration.ts` | pure Plan/Ops transitions, concurrent-save merging, persistence projections, and conflict checks |
+| `shell/use*.ts` | one job of the shell each, with its own state: canvases, launching and driving agents, saving the Plan, starting and reviewing tasks, worktree cleanup, project documents, specialists, adapters, history, agent-to-agent control |
+| `shell/*.ts` (the rest) | pure helpers those hooks share |
+| `App.tsx` | startup, project navigation, core events, and composition of the hooks and surfaces |
 
-The extraction is deliberately incremental: `App.tsx` is still the shell coordinator,
-but it no longer owns duplicate React state for workspace, runtime, or Ops data.
+Each `shell/` hook takes a typed `…Deps` object, so what it needs from the rest of the
+shell is written down in one place. Put new behaviour in the hook that owns the job rather
+than in `App.tsx`.
+
+Load anything not needed for the first screen with `lazy`. `bun run build` fails when
+startup JavaScript passes the ceilings in `scripts/desktop-performance-targets.json`.
+Markdown rendering is the easiest thing to pull in by accident: importing
+`react-markdown` from a module `App.tsx` imports directly adds over 100 KB to startup.
 
 **Terminal frames stay out of React.** A frame is applied to the pane's screen in
 `state/terminalFrames.ts` and delivered straight to the mounted `TerminalSurface`, which
@@ -238,18 +250,47 @@ shadow copies and must not become writable mirrors.
 inside synchronous handlers; refs assigned during render are fresh but make the render
 impure. Prefer a store over adding either.
 
-### Scheduler leases
+### Autonomous work
 
-The core decides which Plan tasks run. Its scheduler thread offers a task as a `pending`
-lease (`ops:scheduler-lease`); the WebView claims it, starts the agent pane, and records
-the lease id on that pane as `schedulerLeaseId`. From then on the core keeps the lease
-alive for as long as that pane has a running session, and expires it once the session
-has ended and no heartbeat arrives.
+The core runs autonomous work; the WebView only shows it. `ops_orchestrator.rs` keeps one
+background thread that makes a pass over every project whose scheduler is on, plus every
+project opened since the app started. In each pass it:
 
-The WebView still heartbeats and reports the outcome, but it is not what holds the
-concurrency limit. A reload gives it a new owner id and a hidden window throttles its
-timers; either used to let a lease expire under a working agent, which freed the slot
-and started one agent more than the limit allowed.
+1. reads what agents reported and closes the panes of agents that have finished;
+2. settles local checks that have ended;
+3. completes objectives whose child tasks are done;
+4. integrates approved results, or sends a repair agent after a Git conflict; and
+5. starts queued tasks while the project has free slots, including due retries.
+
+A pass wakes when an agent's turn or process ends and at least every 1.5 seconds. All of
+its progress is in the Plan and the database, so the next pass, even after a restart,
+continues from what was saved. It does not run in safe mode.
+
+The rules themselves are pure functions in `ops_plan.rs` and `ops_launch.rs`. A few also
+exist in the shell, for actions a person takes on the open project.
+`src/tests/fixtures/ops_plan.json` holds cases that both languages must pass; regenerate it
+from `apps/desktop` with:
+
+```sh
+WHEELJACK_UPDATE_FIXTURES=1 bunx vitest run --globals src/opsPlanParity.test.ts
+```
+
+**Two writers.** The core and the WebView both save the Plan, with optimistic revisions.
+When the WebView's save conflicts it merges field by field (`mergeConcurrentOpsState`) and
+tries again. If both sides assigned a task, the assignment already saved wins, so two
+agents never own one task.
+
+The WebView still delivers steering messages, sends file-conflict directions, runs legacy
+recovery and cleans up worktrees, for the open project only.
+
+### Failures
+
+- An error boundary around the app, and one around each pane, contain a rendering error
+  and offer a reload (`ErrorBoundary.tsx`).
+- `event_log.rs` records failed core commands, background errors, WebView errors and panics
+  in `logs/wheeljack.log` in the app-data directory. The file rotates at 1 MB and one
+  previous file is kept. Lines are redacted before they are written, and an error that
+  repeats within 30 seconds is written once.
 
 ## Pure logic modules
 
@@ -261,7 +302,8 @@ reimplemented inside a component:
 | `agentRuntime.ts` | agent status transitions, message reconciliation, capabilities |
 | `agentComposition.ts` | durable per-agent drafts, attachments, and scroll state |
 | `opsOrchestration.ts` | Plan/Ops scheduling, persistence, and conflict decisions |
-| `opsCoordination.ts` | Plan transitions driven by agents: coordination events, pause and orchestration actions |
+| `opsCoordination.ts` | Plan transitions a person makes: pause and orchestration actions, agent identities |
+| `opsPrompts.ts` | prompts the shell sends to task agents, and the coordination-board request |
 | `opsPresence.ts`, `opsFloor.ts`, `opsRunGraph.ts`, `opsTimeline.ts` | Plan board derivation |
 | `attention.ts` | inbox / pending-interaction derivation |
 | `splitTree.ts` | recursive pane split tree |
@@ -302,6 +344,8 @@ An adapter's own environment overrides these.
 | --- | --- |
 | `src/*.test.ts` | pure logic modules |
 | `src/*.test.tsx` | rendered behaviour via `@testing-library/react` under jsdom |
+| `src/App.flows.test.tsx` | the whole app against an in-memory core (`fakeCore.ts`, `appHarness.tsx`): what the person sees and what the core is told, in order |
+| `src/shell/hooks.test.ts` | shell hooks on their own, for timing and failures that are awkward to reach through the app |
 | `src/sourceContract.test.ts` | invariants with no runtime surface, asserted against raw source text |
 | `src/coreCommands.test.ts` | compile-time expectations for `callCore`: unknown commands and wrong payloads must not type-check |
 | `crates/wheeljack-core/src/tests/bindings.rs` | the generated TypeScript wire types match the Rust types |
@@ -324,11 +368,11 @@ assets with `scripts/check-desktop-bundle.mjs`:
 
 | Bundle metric | Current ceiling | Improvement target |
 | --- | ---: | ---: |
-| Initial JavaScript | 1,734,000 bytes | 1,250,000 bytes |
-| Largest JavaScript chunk | 1,354,000 bytes | 900,000 bytes |
-| Total JavaScript | 1,845,000 bytes | 1,550,000 bytes |
+| Initial JavaScript | 1,100,000 bytes | 900,000 bytes |
+| Largest JavaScript chunk | 670,000 bytes | 500,000 bytes |
+| Total JavaScript | 1,435,000 bytes | 1,250,000 bytes |
 
-The release-preparation build meets all three JavaScript improvement targets. Decorative sticker
+The ceilings sit about 10% above the current build, which does not yet meet the targets. Decorative sticker
 SVGs are bundled separately and fetched from the app's own origin only when needed.
 Structured output uses a bounded writer that flushes while input is idle, and empty
 prompt drainers retire instead of polling SQLite continuously. Global transcript

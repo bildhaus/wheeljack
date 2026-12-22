@@ -82,6 +82,11 @@ Pause **Autonomous pickup** to edit the preview. Changes save as you go.
 
 Enable pickup when the order and assignments look right.
 
+Pickup keeps working while the project is not on screen: with it enabled,
+wheeljack starts eligible tasks as soon as the app opens, even if you open a
+different project. Pause pickup in a project to stop new agents there. Safe
+mode starts none.
+
 Agent coordination requests—messages, child tasks, and handoffs—flow through the
 configured autonomy policy and are recorded in history. Relationships are soft
 by default, so they share context without serializing work. Mark a relationship

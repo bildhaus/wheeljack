@@ -33,7 +33,10 @@ in **Settings → Application → Storage** so you do not need to guess a
 platform-specific path.
 
 The directory contains the SQLite database and local subdirectories for items
-such as attachments, cache, updates, recovery, and crash diagnostics. Settings
+such as attachments, cache, updates, recovery, logs, and crash diagnostics. The
+`logs` directory holds a small record of failures, at most about 2 MB. Common
+secret formats are redacted and your home directory is shortened to `~` before a
+line is written, and nothing is uploaded. Settings
 shows attachment count and disk usage. The core removes image copies only when
 they are no longer referenced by a saved draft, unresolved prompt delivery, or
 durable transcript; cleanup runs at startup and can be requested manually.
