@@ -154,8 +154,6 @@ fn ops_scheduler_leases_tasks_once_with_pause_and_concurrency() {
     assert!(claim_ops_lease(&db, "project-1", "owner-1")
         .unwrap()
         .is_none());
-    heartbeat_ops_lease(&db, &first.id, "owner-1").unwrap();
-    assert!(heartbeat_ops_lease(&db, &first.id, "wrong-owner").is_err());
 
     configure_ops_scheduler(
         &db,
@@ -167,8 +165,8 @@ fn ops_scheduler_leases_tasks_once_with_pause_and_concurrency() {
         Some("codex-cli"),
     )
     .unwrap();
-    finish_ops_lease(&db, &first.id, "owner-1", "completed").unwrap();
-    finish_ops_lease(&db, &second.id, "owner-1", "released").unwrap();
+    close_ops_lease(&db, &first.id, "completed").unwrap();
+    close_ops_lease(&db, &second.id, "released").unwrap();
     assert!(tick_ops_scheduler(&db).unwrap().is_empty());
 
     configure_ops_scheduler(
@@ -214,7 +212,6 @@ fn ops_scheduler_recovers_a_lease_owned_by_a_previous_process() {
         .unwrap()
         .unwrap();
 
-    assert!(finish_ops_lease(&db, &lease.id, "new-process", "failed").is_err());
     let recovered = recover_ops_lease(&db, &lease.id, "failed").unwrap();
     assert_eq!(recovered.state, "failed");
     assert!(recover_ops_lease(&db, &lease.id, "failed").is_err());

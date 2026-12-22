@@ -656,28 +656,12 @@ pub(crate) fn parse_intent(req: IntentParseRequest) -> ParsedIntentDto {
     }
 }
 
-pub(crate) fn build_orchestrator_harness_prompt(payload: &Value) -> String {
-    let request_id = payload
-        .get("requestId")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let user_request = payload
-        .get("userRequest")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let workspace_name = payload
-        .get("workspaceName")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let workspace_path = payload
-        .get("workspacePath")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let nodes = payload
-        .get("nodes")
-        .filter(|nodes| nodes.is_array())
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+pub(crate) fn build_orchestrator_harness_prompt(request: &OrchestratorHarnessRequest) -> String {
+    let request_id = request.request_id.as_deref().unwrap_or_default();
+    let user_request = request.user_request.as_deref().unwrap_or_default();
+    let workspace_name = request.workspace_name.as_deref().unwrap_or_default();
+    let workspace_path = request.workspace_path.as_deref().unwrap_or_default();
+    let nodes = request.nodes.as_deref().unwrap_or_default();
     let context = json!({
         "requestId": request_id,
         "workspace": { "name": workspace_name, "path": workspace_path },

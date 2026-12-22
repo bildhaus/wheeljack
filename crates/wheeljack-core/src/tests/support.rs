@@ -1,6 +1,16 @@
 use crate::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// A command's request, from the JSON the shell would send.
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(payload: Value) -> T {
+    serde_json::from_value(payload).expect("request")
+}
+
+/// A command's response, as the JSON the shell would receive.
+pub(crate) fn wire(response: impl serde::Serialize) -> Value {
+    serde_json::to_value(response).expect("response")
+}
+
 #[derive(Default)]
 pub(super) struct RecordingSink {
     pub(super) events: Mutex<Vec<(String, Value)>>,

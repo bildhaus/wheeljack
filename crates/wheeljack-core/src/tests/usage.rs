@@ -1,4 +1,5 @@
 use super::support::test_init;
+use super::support::{parse, wire};
 use crate::*;
 
 fn usage_db() -> Connection {
@@ -42,9 +43,10 @@ fn insert_session(db: &Connection, id: &str, adapter_id: &str, provider: &str, m
 fn codex_usage_is_unpriced_idempotent_and_requires_api_classification() {
     let db = usage_db();
     insert_session(&db, "codex-session", "codex-cli", "openai", "gpt-5.4");
+
     set_usage_billing_override(
         &db,
-        json!({ "adapterId": "codex-cli", "providerId": "openai", "billingKind": "api" }),
+        &parse(json!({ "adapterId": "codex-cli", "providerId": "openai", "billingKind": "api" })),
     )
     .unwrap();
     let line = json!({
@@ -86,7 +88,7 @@ fn codex_usage_is_unpriced_idempotent_and_requires_api_classification() {
     let count: i64 = db
         .query_row("SELECT COUNT(*) FROM usage_records", [], |row| row.get(0))
         .unwrap();
-    let dashboard = query_usage_dashboard(&db, json!({})).unwrap();
+    let dashboard = wire(query_usage_dashboard(&db, parse(json!({}))).unwrap());
     assert_eq!(count, 1);
     assert_eq!(dashboard["totals"]["inputTokens"], 120);
     assert_eq!(dashboard["totals"]["cacheReadTokens"], 40);
@@ -162,7 +164,7 @@ fn opencode_reported_cost_uses_guardrails_and_override() {
     )
     .unwrap();
 
-    let before = query_usage_dashboard(&db, json!({})).unwrap();
+    let before = wire(query_usage_dashboard(&db, parse(json!({}))).unwrap());
     assert_eq!(before["totals"]["costNanoUsd"], 2_000_000);
     assert_eq!(before["coverage"]["unknownRecords"], 1);
     assert_eq!(before["coverage"]["excludedSubscriptionRecords"], 1);
@@ -172,28 +174,30 @@ fn opencode_reported_cost_uses_guardrails_and_override() {
     );
     set_usage_billing_override(
         &db,
-        json!({ "adapterId": "opencode", "providerId": "claude-max", "billingKind": "api" }),
+        &parse(
+            json!({ "adapterId": "opencode", "providerId": "claude-max", "billingKind": "api" }),
+        ),
     )
     .unwrap();
-    let guarded = query_usage_dashboard(&db, json!({})).unwrap();
+    let guarded = wire(query_usage_dashboard(&db, parse(json!({}))).unwrap());
     assert_eq!(guarded["totals"]["costNanoUsd"], 2_000_000);
     assert_eq!(guarded["coverage"]["excludedSubscriptionRecords"], 1);
 
     set_usage_billing_override(
         &db,
-        json!({ "adapterId": "opencode", "providerId": "anthropic", "billingKind": "api" }),
+        &parse(json!({ "adapterId": "opencode", "providerId": "anthropic", "billingKind": "api" })),
     )
     .unwrap();
-    let metered = query_usage_dashboard(&db, json!({})).unwrap();
+    let metered = wire(query_usage_dashboard(&db, parse(json!({}))).unwrap());
     assert_eq!(metered["totals"]["costNanoUsd"], 5_000_000);
     assert_eq!(metered["coverage"]["unknownRecords"], 0);
 
     set_usage_billing_override(
         &db,
-        json!({ "adapterId": "opencode", "providerId": "anthropic", "billingKind": "subscription" }),
+        &parse(json!({ "adapterId": "opencode", "providerId": "anthropic", "billingKind": "subscription" })),
     )
     .unwrap();
-    let excluded = query_usage_dashboard(&db, json!({})).unwrap();
+    let excluded = wire(query_usage_dashboard(&db, parse(json!({}))).unwrap());
     assert_eq!(excluded["totals"]["costNanoUsd"], 2_000_000);
     assert_eq!(excluded["coverage"]["excludedSubscriptionRecords"], 2);
 }
@@ -242,7 +246,7 @@ fn opencode_usage_unwraps_sse_payload_envelope() {
     )
     .unwrap());
 
-    let dashboard = query_usage_dashboard(&db, json!({})).unwrap();
+    let dashboard = wire(query_usage_dashboard(&db, parse(json!({}))).unwrap());
     assert_eq!(dashboard["totals"]["costNanoUsd"], 4_000_000);
     assert_eq!(dashboard["totals"]["inputTokens"], 120);
     assert_eq!(dashboard["totals"]["cacheReadTokens"], 40);
@@ -329,7 +333,7 @@ fn claude_and_pi_ingestion_respect_auth_and_reported_cost() {
     )
     .unwrap();
 
-    let dashboard = query_usage_dashboard(&db, json!({})).unwrap();
+    let dashboard = wire(query_usage_dashboard(&db, parse(json!({}))).unwrap());
     assert_eq!(dashboard["totals"]["costNanoUsd"], 5_000_000);
     assert_eq!(dashboard["totals"]["inputTokens"], 70);
     assert_eq!(dashboard["totals"]["cacheWriteTokens"], 5);
@@ -404,7 +408,7 @@ fn pi_session_stats_replace_fallback_events_with_authoritative_totals() {
         .unwrap());
     }
 
-    let fallback = query_usage_dashboard(&db, json!({})).unwrap();
+    let fallback = wire(query_usage_dashboard(&db, parse(json!({}))).unwrap());
     assert_eq!(fallback["totals"]["costNanoUsd"], 6_000_000);
     assert_eq!(fallback["totals"]["inputTokens"], 26);
     assert_eq!(fallback["totals"]["cacheWriteTokens"], 14);
@@ -448,7 +452,7 @@ fn pi_session_stats_replace_fallback_events_with_authoritative_totals() {
         .unwrap();
     assert_eq!(record_count, 1);
     assert_eq!(source_key, "pi:session-total");
-    let authoritative = query_usage_dashboard(&db, json!({})).unwrap();
+    let authoritative = wire(query_usage_dashboard(&db, parse(json!({}))).unwrap());
     assert_eq!(authoritative["totals"]["costNanoUsd"], 12_000_000);
     assert_eq!(authoritative["totals"]["inputTokens"], 100);
     assert_eq!(authoritative["totals"]["cacheReadTokens"], 20);
@@ -482,7 +486,7 @@ fn pi_session_stats_replace_fallback_events_with_authoritative_totals() {
         6,
     )
     .unwrap());
-    let updated = query_usage_dashboard(&db, json!({})).unwrap();
+    let updated = wire(query_usage_dashboard(&db, parse(json!({}))).unwrap());
     assert_eq!(updated["totals"]["costNanoUsd"], 15_000_000);
     assert_eq!(updated["totals"]["inputTokens"], 120);
     assert_eq!(updated["totals"]["cacheWriteTokens"], 11);

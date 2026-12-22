@@ -395,7 +395,9 @@ impl CoreHost {
         if slot.is_none() {
             let app_data_dir = init.app_data_dir.clone();
             let core = Core::new(init, self.events.clone()).map_err(|error| error.to_string())?;
-            *slot = Some(Arc::new(core));
+            let core = Arc::new(core);
+            core.start_orchestration();
+            *slot = Some(core);
             *self
                 .app_data_dir
                 .lock()
@@ -1433,6 +1435,7 @@ fn canonical_update_source(update_dir: &Path, source: &Path) -> Result<PathBuf, 
 }
 
 pub fn run() {
+    wheeljack_core::install_panic_logging();
     #[cfg(target_os = "macos")]
     let adapter_environment = inherit_login_shell_path();
     #[cfg(not(target_os = "macos"))]

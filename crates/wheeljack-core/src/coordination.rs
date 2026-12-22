@@ -20,17 +20,18 @@ pub(crate) fn prepare_coordination_prompt(
     prompt: &str,
     handoff: &str,
     task_id: Option<&str>,
-) -> Result<Value> {
+) -> Result<CoordinationPromptDto> {
     let node = nodes
         .iter()
         .find(|node| node.id == node_id)
         .ok_or_else(|| anyhow!("coordination prompt node was not found"))?;
     if !is_coordinated_agent_node(node) || contains_coordination_prompt_text(prompt) {
-        return Ok(json!({
-            "prompt": prompt,
-            "wrapped": false,
-            "board": Value::Null
-        }));
+        return Ok(CoordinationPromptDto {
+            prompt: prompt.to_string(),
+            wrapped: false,
+            board: Value::Null,
+            ensure_request: None,
+        });
     }
 
     let cwd = node
@@ -48,11 +49,12 @@ pub(crate) fn prepare_coordination_prompt(
         .iter()
         .any(|shared| coordination_path_key(shared) == cwd_key);
     if !existing_board && !shared_cwd {
-        return Ok(json!({
-            "prompt": prompt,
-            "wrapped": false,
-            "board": Value::Null
-        }));
+        return Ok(CoordinationPromptDto {
+            prompt: prompt.to_string(),
+            wrapped: false,
+            board: Value::Null,
+            ensure_request: None,
+        });
     }
 
     let board = coordination_board_for_cwd(nodes, cwd, workspace_path);
@@ -103,25 +105,33 @@ pub(crate) fn prepare_coordination_prompt(
     let callsigns = peers
         .iter()
         .filter_map(|peer| peer.get("callsign").and_then(Value::as_str))
+        .map(str::to_string)
         .collect::<Vec<_>>();
-    Ok(json!({
-        "prompt": wrapped_prompt,
-        "wrapped": true,
-        "board": board,
-        "ensureRequest": {
-            "cwd": cwd,
-            "boardId": board.get("boardId").and_then(Value::as_str).unwrap_or_default(),
-            "callsigns": callsigns,
-            "agentEvent": {
-                "callsign": node.title,
-                "task": event_task,
-                "taskId": task_id,
-                "status": "queued",
-                "expectedFiles": [],
-                "handoff": handoff
-            }
-        }
-    }))
+    let ensure_request = CoordinationBoardEnsureRequest {
+        cwd: cwd.to_string(),
+        board_id: board
+            .get("boardId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        callsigns,
+        agent_event: Some(CoordinationAgentEventDto {
+            callsign: node.title.clone(),
+            task: event_task,
+            task_id: task_id.map(str::to_string),
+            status: Some("queued".to_string()),
+            expected_files: vec![],
+            handoff: Some(handoff.to_string()),
+            note: None,
+            run_id: None,
+        }),
+    };
+    Ok(CoordinationPromptDto {
+        prompt: wrapped_prompt,
+        wrapped: true,
+        board,
+        ensure_request: Some(ensure_request),
+    })
 }
 
 fn coordination_peer_prompt_row(peer: &Value) -> String {

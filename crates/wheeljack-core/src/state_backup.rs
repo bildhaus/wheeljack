@@ -149,8 +149,11 @@ pub(crate) fn preview_bundle(path: &Path) -> Result<BackupPreview> {
     verified_manifest(path).map(|(_, preview)| preview)
 }
 
-pub(crate) fn restore_status(app_dir: &Path) -> Value {
-    json!({ "pending": app_dir.join(PENDING).exists(), "error": fs::read_to_string(app_dir.join("restore-error.txt")).ok() })
+pub(crate) fn restore_status(app_dir: &Path) -> RestoreStatusDto {
+    RestoreStatusDto {
+        pending: app_dir.join(PENDING).exists(),
+        error: fs::read_to_string(app_dir.join("restore-error.txt")).ok(),
+    }
 }
 
 pub(crate) fn restore_on_startup(app_dir: &Path) {
@@ -655,9 +658,10 @@ mod tests {
         );
         fs::create_dir(root.join("source").join(PENDING)).unwrap();
         restore_on_startup(&root.join("source"));
-        assert_eq!(restore_status(&root.join("source"))["pending"], false);
-        assert!(restore_status(&root.join("source"))["error"]
-            .as_str()
+        assert!(!restore_status(&root.join("source")).pending);
+        assert!(restore_status(&root.join("source"))
+            .error
+            .as_deref()
             .unwrap()
             .contains("could not finish"));
         assert_eq!(

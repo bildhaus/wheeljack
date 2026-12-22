@@ -314,11 +314,11 @@ pub(crate) fn terminal_session_index_from_nodes(
     query: Option<&str>,
     db: Option<&Connection>,
     include_transcripts: bool,
-) -> Value {
+) -> TerminalSessionIndexDto {
     let include_transcripts = include_transcripts || query.is_some();
     let mut sessions = Vec::new();
-    let mut transcript_by_id = serde_json::Map::new();
-    let mut search_text_by_id = serde_json::Map::new();
+    let mut transcript_by_id = BTreeMap::new();
+    let mut search_text_by_id = BTreeMap::new();
     let mut search_text = Vec::new();
     let mut search_results = Vec::new();
 
@@ -357,19 +357,16 @@ pub(crate) fn terminal_session_index_from_nodes(
             });
         let adapter_id = persisted
             .as_ref()
-            .and_then(|session| session.adapter_id.as_ref())
-            .map(|value| Value::String(value.clone()))
-            .unwrap_or_else(|| terminal_node_string_value(&node.data, "adapterId"));
+            .and_then(|session| session.adapter_id.clone())
+            .or_else(|| terminal_node_string_value(&node.data, "adapterId"));
         let cwd = persisted
             .as_ref()
-            .and_then(|session| session.cwd.as_ref())
-            .map(|value| Value::String(value.clone()))
-            .unwrap_or_else(|| terminal_node_string_value(&node.data, "cwd"));
+            .and_then(|session| session.cwd.clone())
+            .or_else(|| terminal_node_string_value(&node.data, "cwd"));
         let status = persisted
             .as_ref()
-            .and_then(|session| session.status.as_ref())
-            .map(|value| Value::String(value.clone()))
-            .unwrap_or_else(|| terminal_node_string_value(&node.data, "status"));
+            .and_then(|session| session.status.clone())
+            .or_else(|| terminal_node_string_value(&node.data, "status"));
         let started_at = persisted
             .as_ref()
             .and_then(|session| session.started_at.as_ref())
@@ -377,15 +374,8 @@ pub(crate) fn terminal_session_index_from_nodes(
             .unwrap_or_else(|| node.created_at.clone());
         let ended_at = persisted
             .as_ref()
-            .and_then(|session| session.ended_at.as_ref())
-            .map(|value| Value::String(value.clone()))
-            .unwrap_or_else(|| {
-                if status.as_str() == Some("exited") {
-                    Value::String(node.updated_at.clone())
-                } else {
-                    Value::Null
-                }
-            });
+            .and_then(|session| session.ended_at.clone())
+            .or_else(|| (status.as_deref() == Some("exited")).then(|| node.updated_at.clone()));
         let transcript_text = transcript.join("\n");
         let transcript_preview = persisted
             .as_ref()
@@ -398,18 +388,18 @@ pub(crate) fn terminal_session_index_from_nodes(
             .map(|session| session.chunk_count)
             .unwrap_or(transcript.len() as i64);
 
-        let session = json!({
-            "id": session_id,
-            "nodeId": node.id,
-            "nodeTitle": node.title,
-            "adapterId": adapter_id,
-            "cwd": cwd,
-            "status": status,
-            "startedAt": started_at,
-            "endedAt": ended_at,
-            "chunkCount": chunk_count,
-            "transcriptPreview": transcript_preview,
-        });
+        let session = TerminalIndexSessionDto {
+            id: session_id.clone(),
+            node_id: node.id.clone(),
+            node_title: node.title.clone(),
+            adapter_id: adapter_id.clone(),
+            cwd: cwd.clone(),
+            status: status.clone(),
+            started_at,
+            ended_at,
+            chunk_count,
+            transcript_preview: transcript_preview.clone(),
+        };
         let searchable_cwd = node
             .data
             .get("cwd")
@@ -417,21 +407,21 @@ pub(crate) fn terminal_session_index_from_nodes(
             .unwrap_or_default();
         let searchable =
             format!("{}\n{}\n{}", node.title, searchable_cwd, transcript_text).to_lowercase();
-        let search_result = json!({
-            "sessionId": session_id,
-            "nodeId": node.id,
-            "nodeTitle": node.title,
-            "adapterId": session["adapterId"].clone(),
-            "cwd": session["cwd"].clone(),
-            "status": session["status"].clone(),
-            "startedAt": node.created_at,
-            "snippet": session["transcriptPreview"].clone(),
-        });
+        let search_result = TerminalIndexMatchDto {
+            session_id: session_id.clone(),
+            node_id: node.id.clone(),
+            node_title: node.title.clone(),
+            adapter_id,
+            cwd,
+            status,
+            started_at: node.created_at.clone(),
+            snippet: transcript_preview,
+        };
 
         if include_transcripts {
-            transcript_by_id.insert(session_id.clone(), Value::String(transcript_text));
-            search_text_by_id.insert(session_id.clone(), Value::String(searchable.clone()));
-            search_text.push(Value::String(searchable));
+            transcript_by_id.insert(session_id.clone(), transcript_text);
+            search_text_by_id.insert(session_id.clone(), searchable.clone());
+            search_text.push(searchable);
         }
         sessions.push(session);
         if include_transcripts {
@@ -440,21 +430,18 @@ pub(crate) fn terminal_session_index_from_nodes(
     }
 
     let matches = terminal_session_index_matches(query, &search_text, &search_results);
-    json!({
-        "sessions": sessions,
-        "transcriptById": Value::Object(transcript_by_id),
-        "searchTextById": Value::Object(search_text_by_id),
-        "searchText": search_text,
-        "searchResults": search_results,
-        "matches": matches,
-    })
+    TerminalSessionIndexDto {
+        sessions,
+        transcript_by_id,
+        search_text_by_id,
+        search_text,
+        search_results,
+        matches,
+    }
 }
 
-pub(crate) fn terminal_node_string_value(data: &Value, key: &str) -> Value {
-    data.get(key)
-        .and_then(Value::as_str)
-        .map(|value| Value::String(value.to_string()))
-        .unwrap_or(Value::Null)
+pub(crate) fn terminal_node_string_value(data: &Value, key: &str) -> Option<String> {
+    data.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
 pub(crate) fn terminal_node_visible_transcript(data: &Value) -> Vec<String> {
@@ -494,9 +481,9 @@ pub(crate) fn terminal_transcript_preview(chunks: &[String]) -> String {
 
 pub(crate) fn terminal_session_index_matches(
     query: Option<&str>,
-    search_text: &[Value],
-    search_results: &[Value],
-) -> Vec<Value> {
+    search_text: &[String],
+    search_results: &[TerminalIndexMatchDto],
+) -> Vec<TerminalIndexMatchDto> {
     let normalized = query.unwrap_or_default().trim().to_lowercase();
     if normalized.is_empty() {
         return Vec::new();
@@ -504,10 +491,7 @@ pub(crate) fn terminal_session_index_matches(
     search_text
         .iter()
         .zip(search_results.iter())
-        .filter(|(text, _)| {
-            text.as_str()
-                .is_some_and(|value| value.contains(&normalized))
-        })
+        .filter(|(text, _)| text.contains(&normalized))
         .map(|(_, result)| result.clone())
         .collect()
 }
@@ -560,6 +544,7 @@ pub(crate) struct NodeSelectionChange {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DeleteSelectedNodesResult {
     pub(crate) deleted_count: usize,
@@ -837,6 +822,7 @@ pub(crate) fn parse_callsign_panel_input(transcript: &str) -> Option<(String, St
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CallsignPanelInputTarget {
     pub(crate) callsign: String,
@@ -904,7 +890,7 @@ pub(crate) fn callsign_panel_input_route_payload(
     routed_node: Option<CanvasNodeDto>,
     nodes: Option<Vec<CanvasNodeDto>>,
     workspaces: Option<Vec<CanvasDto>>,
-) -> Value {
+) -> CallsignPanelInputRouteDto {
     let status = if target.is_active_workspace {
         format!("Sent input to {}.", target.node_title)
     } else {
@@ -913,17 +899,18 @@ pub(crate) fn callsign_panel_input_route_payload(
     let handoff = target
         .is_active_workspace
         .then(|| callsign_panel_input_handoff_for_target(nodes.as_deref().unwrap_or(&[]), &target));
-    json!({
-        "target": target,
-        "pendingPromptId": pending_prompt_id,
-        "routedNode": routed_node,
-        "nodes": nodes,
-        "workspaces": workspaces,
-        "focusedNodeId": target.is_active_workspace.then(|| target.node_id.clone()),
-        "selectedNodeIds": if target.is_active_workspace { vec![target.node_id.clone()] } else { Vec::<String>::new() },
-        "callsignPanelInputHandoff": handoff,
-        "status": status,
-    })
+    let active_node = target.is_active_workspace.then(|| target.node_id.clone());
+    CallsignPanelInputRouteDto {
+        pending_prompt_id,
+        routed_node,
+        nodes,
+        workspaces,
+        focused_node_id: active_node.clone(),
+        selected_node_ids: active_node.into_iter().collect(),
+        callsign_panel_input_handoff: handoff,
+        status,
+        target,
+    }
 }
 
 pub(crate) fn queue_panel_input_on_nodes(
@@ -985,7 +972,7 @@ pub(crate) fn clear_pending_prompt_in_nodes(
 pub(crate) fn callsign_panel_input_handoff_for_target(
     nodes: &[CanvasNodeDto],
     target: &CallsignPanelInputTarget,
-) -> Value {
+) -> CallsignPanelInputHandoffDto {
     let from_node_id = nodes
         .iter()
         .find(|node| {
@@ -994,14 +981,14 @@ pub(crate) fn callsign_panel_input_handoff_for_target(
                     || node.title.eq_ignore_ascii_case("txtl orchestrator"))
         })
         .map(|node| node.id.clone());
-    json!({
-        "id": id("handoff"),
-        "fromNodeId": from_node_id,
-        "toNodeId": target.node_id,
-        "toNodeTitle": target.node_title,
-        "input": target.input,
-        "createdAt": now(),
-    })
+    CallsignPanelInputHandoffDto {
+        id: id("handoff"),
+        from_node_id,
+        to_node_id: target.node_id.clone(),
+        to_node_title: target.node_title.clone(),
+        input: target.input.clone(),
+        created_at: now(),
+    }
 }
 
 pub(crate) struct ClearTerminalTranscriptsResult {

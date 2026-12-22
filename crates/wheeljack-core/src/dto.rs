@@ -88,6 +88,7 @@ pub struct BotProfileInput {
 pub struct BotUpsertRequest {
     pub bot: BotProfileInput,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub record_launch: bool,
 }
 
@@ -202,6 +203,7 @@ pub struct ProjectDocumentWriteDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub struct ProjectDocumentsWriteRequest {
     pub project_path: String,
     pub writes: Vec<ProjectDocumentWriteDto>,
@@ -341,6 +343,7 @@ pub struct CanvasDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub struct CanvasPatchDto {
     pub project: Option<ProjectDto>,
     pub theme_id: Option<String>,
@@ -477,9 +480,11 @@ pub struct OrchestratorAssignmentDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub struct OrchestratorRouteRequest {
     pub transcript: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<OrchestratorAssignmentDto>>", optional))]
     pub assignments: Vec<OrchestratorAssignmentDto>,
     pub canvas_id: Option<String>,
     #[serde(default)]
@@ -519,13 +524,17 @@ pub struct OrchestratorRouteResultDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct RouteRequest {
     pub(crate) workspace_id: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub(crate) recipient_ids: Vec<String>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<String>", optional))]
     pub(crate) message: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<OrchestratorAssignmentDto>>", optional))]
     pub(crate) assignments: Vec<OrchestratorAssignmentDto>,
     #[serde(default)]
     pub(crate) task_id: Option<String>,
@@ -592,8 +601,10 @@ pub(crate) struct SessionEventAppendRequest {
     pub(crate) kind: String,
     pub(crate) status: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<String>", optional))]
     pub(crate) message: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Value>", optional))]
     pub(crate) payload: Value,
 }
 
@@ -614,7 +625,7 @@ pub struct AdapterDto {
     #[cfg_attr(test, ts(optional))]
     pub presentation: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
+    #[cfg_attr(test, ts(optional, type = "{ preferred?: { protocol?: string } }"))]
     pub streaming: Option<Value>,
     pub status: String,
     pub setup_hint: String,
@@ -627,6 +638,7 @@ pub struct AdapterDto {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct AdapterLaunchConfig {
     #[serde(default)]
     pub(crate) model: Option<String>,
@@ -821,6 +833,7 @@ pub(crate) struct GithubReleaseAsset {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub struct GitWorktreeCreateRequest {
     pub project_path: String,
     #[serde(default)]
@@ -912,6 +925,7 @@ pub struct GitWorktreeRemoveResult {
 pub struct GitTaskWorkspacesCleanupRequest {
     pub project_path: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub protected_paths: Vec<String>,
 }
 
@@ -937,10 +951,12 @@ pub struct GitTaskWorkspacesCleanupResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub struct CoordinationBoardEnsureRequest {
     pub cwd: String,
     pub board_id: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub callsigns: Vec<String>,
     #[serde(default)]
     pub agent_event: Option<CoordinationAgentEventDto>,
@@ -949,6 +965,7 @@ pub struct CoordinationBoardEnsureRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub struct CoordinationAgentEventDto {
     pub callsign: String,
     pub task: String,
@@ -984,11 +1001,14 @@ pub struct CoordinationTaskDto {
     pub id: String,
     pub title: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<String>", optional))]
     pub detail: String,
     pub status: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub assignees: Vec<String>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<String>", optional))]
     pub priority: String,
 }
 
@@ -998,8 +1018,10 @@ pub struct CoordinationTaskDto {
 pub struct CoordinationBoardSyncRequest {
     pub cwd: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub callsigns: Vec<String>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<CoordinationTaskDto>>", optional))]
     pub tasks: Vec<CoordinationTaskDto>,
 }
 
@@ -1009,6 +1031,7 @@ pub struct CoordinationBoardSyncRequest {
 pub struct CoordinationBoardEventsRequest {
     pub cwd: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<BTreeMap<String, usize>>", optional))]
     pub cursors: BTreeMap<String, usize>,
 }
 
@@ -1134,6 +1157,7 @@ fn default_autonomy_rate() -> u8 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub struct AgentControlRequestDto {
     pub request_id: String,
     pub source_session_id: String,
@@ -1168,6 +1192,7 @@ pub struct AgentControlAuthorizationDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub struct AgentControlResultRequest {
     pub request_id: String,
     pub source_session_id: String,
@@ -1223,6 +1248,15 @@ pub struct GitStatusRequest {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct NoRequest {}
+
+/// An error the WebView caught, for the local failure log.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsLogWriteRequest {
+    pub source: String,
+    pub message: String,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -1432,31 +1466,27 @@ pub struct OpsSchedulerProjectRequest {
     pub project_id: String,
 }
 
+/// Runs a task's verification command after a person approved it.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-pub struct OpsSchedulerClaimRequest {
+pub struct OpsVerificationStartRequest {
     pub project_id: String,
-    /// Identifies the WebView instance that will run the task.
-    pub owner_id: String,
+    pub task_id: String,
+    /// The command and report that were on screen. The run is refused if either changed.
+    pub command: String,
+    pub reported_at: String,
+    /// Reuse this command without asking again until the app restarts.
+    pub remember: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-pub struct OpsSchedulerHeartbeatRequest {
-    pub lease_id: String,
-    pub owner_id: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct OpsSchedulerFinishRequest {
-    pub lease_id: String,
-    pub owner_id: String,
-    /// `completed`, `released`, or `failed`.
-    pub state: String,
+pub struct OpsVerificationStopRequest {
+    pub project_id: String,
+    pub task_id: String,
+    pub session_id: String,
 }
 
 /// Finishes a lease whose owner is gone, e.g. one claimed before a WebView reload.

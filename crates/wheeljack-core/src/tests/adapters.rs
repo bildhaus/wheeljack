@@ -287,7 +287,9 @@ fn adapter_updates_exclude_new_session_spawns() {
     for command in ["pty_spawn", "agent_structured_spawn"] {
         let response: Value =
             serde_json::from_str(&core.call_json(
-                &json!({ "id": command, "command": command, "payload": {} }).to_string(),
+                &json!({ "id": command, "command": command, "payload": {
+                    "nodeId": "node", "adapterId": "claude-code", "command": "claude", "cwd": "/", "prompt": ""
+                } }).to_string(),
             ))
             .unwrap();
         assert_eq!(response["ok"], false);

@@ -115,7 +115,7 @@ fn completed_payload_expiry_and_clear_preserve_idempotency_and_unresolved_prompt
         changed.payload.prompt = "different".to_string();
         assert!(submit_prompt_delivery(&db, &changed).is_err());
     }
-    core.session_clear_transcripts().unwrap();
+    core.session_clear_transcripts(NoRequest {}).unwrap();
     let db = core.lock_db().unwrap();
     assert!(submit_prompt_delivery(&db, &recent)
         .unwrap()
@@ -437,9 +437,9 @@ fn history_maintenance_enforces_global_limit_repeatedly() {
 
 fn spawn_echo(core: &Core) -> String {
     let (command, args) = test_structured_echo_command();
-    let result = core.agent_structured_spawn(json!({ "nodeId":"node", "adapterId":"claude-code", "command":command, "args":args,
-        "cwd":core.paths.app_data_dir, "prompt":"", "promptDelivery":"stdin", "protocol":"claude-stream-json" })).unwrap();
-    result["id"].as_str().unwrap().to_string()
+    let result = core.agent_structured_spawn(parse(json!({ "nodeId":"node", "adapterId":"claude-code", "command":command, "args":args,
+        "cwd":core.paths.app_data_dir, "prompt":"", "promptDelivery":"stdin", "protocol":"claude-stream-json" }))).unwrap();
+    result.id
 }
 
 #[test]
@@ -450,9 +450,9 @@ fn accepted_send_retries_only_local_persistence_and_retires_empty_drainer() {
     core.lock_db().unwrap().execute_batch("CREATE TRIGGER fail_input BEFORE INSERT ON session_chunks
         WHEN NEW.stream = 'agent-input' BEGIN SELECT RAISE(FAIL, 'injected persistence failure'); END;").unwrap();
     let prompt_id = Uuid::now_v7().to_string();
-    core.session_prompt_submit(
+    core.session_prompt_submit(parse(
         json!({ "sessionId":session_id, "clientPromptId":prompt_id, "prompt":"exactly once" }),
-    )
+    ))
     .unwrap();
     assert!(wait_until(|| sink
         .snapshot()
@@ -466,7 +466,7 @@ fn accepted_send_retries_only_local_persistence_and_retires_empty_drainer() {
         "dispatching"
     );
     assert!(core
-        .session_prompt_retry(json!({"deliveryId":prompt_id}))
+        .session_prompt_retry(parse(json!({"deliveryId":prompt_id})))
         .is_err());
     core.lock_db()
         .unwrap()
@@ -497,9 +497,9 @@ fn accepted_send_retries_only_local_persistence_and_retires_empty_drainer() {
         1
     );
     let second_id = Uuid::now_v7().to_string();
-    core.session_prompt_submit(
+    core.session_prompt_submit(parse(
         json!({ "sessionId":session_id, "clientPromptId":second_id, "prompt":"next" }),
-    )
+    ))
     .unwrap();
     assert!(wait_until(|| load_prompt_delivery(
         &core.lock_db().unwrap(),

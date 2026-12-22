@@ -179,28 +179,17 @@ pub(crate) fn normalize_command_cwd(path: PathBuf) -> PathBuf {
     path
 }
 
-pub(crate) fn payload_bytes(payload: &Value) -> Result<Vec<u8>> {
-    if let Some(value) = payload.get("dataBase64").and_then(Value::as_str) {
+pub(crate) fn pty_write_bytes(request: &PtyWriteRequest) -> Result<Vec<u8>> {
+    if let Some(value) = &request.data_base64 {
         return general_purpose::STANDARD
             .decode(value)
             .map_err(|error| anyhow!(error.to_string()));
     }
-    if let Some(value) = payload.get("data").and_then(Value::as_str) {
-        return Ok(value.as_bytes().to_vec());
+    match &request.data {
+        Some(PtyWriteData::Text(text)) => Ok(text.as_bytes().to_vec()),
+        Some(PtyWriteData::Bytes(bytes)) => Ok(bytes.clone()),
+        None => bail!("pty_write payload.data or payload.dataBase64 is required"),
     }
-    if let Some(values) = payload.get("data").and_then(Value::as_array) {
-        return values
-            .iter()
-            .map(|value| {
-                value
-                    .as_u64()
-                    .filter(|byte| *byte <= u8::MAX as u64)
-                    .map(|byte| byte as u8)
-                    .ok_or_else(|| anyhow!("pty_write payload.data must contain bytes"))
-            })
-            .collect();
-    }
-    bail!("pty_write payload.data or payload.dataBase64 is required");
 }
 
 pub(crate) fn split_launch_command(value: &str) -> Result<Vec<String>> {
@@ -442,34 +431,30 @@ pub(crate) const PASTE_THEN_ENTER_SUBMIT_DELAY_MS: u64 = 180;
 const BRACKETED_PASTE_START: &str = "\x1b[200~";
 const BRACKETED_PASTE_END: &str = "\x1b[201~";
 
-pub(crate) fn prompt_input_writes_payload(prompt: &str, strategy: &str) -> Value {
+pub(crate) fn prompt_input_writes_payload(prompt: &str, strategy: &str) -> PromptInputWritesDto {
+    let write = |data: String, delay_before_ms| PromptInputWriteDto {
+        data,
+        delay_before_ms,
+    };
     match strategy {
-        "manual" => json!({
-            "strategy": "manual",
-            "writes": []
-        }),
-        "paste_then_enter" => json!({
-            "strategy": "paste_then_enter",
-            "writes": [
-                {
-                    "data": format!("{BRACKETED_PASTE_START}{prompt}{BRACKETED_PASTE_END}"),
-                    "delayBeforeMs": 0
-                },
-                {
-                    "data": "\r",
-                    "delayBeforeMs": PASTE_THEN_ENTER_SUBMIT_DELAY_MS
-                }
-            ]
-        }),
-        _ => json!({
-            "strategy": "stdin",
-            "writes": [
-                {
-                    "data": format!("{prompt}\r"),
-                    "delayBeforeMs": 0
-                }
-            ]
-        }),
+        "manual" => PromptInputWritesDto {
+            strategy: "manual",
+            writes: vec![],
+        },
+        "paste_then_enter" => PromptInputWritesDto {
+            strategy: "paste_then_enter",
+            writes: vec![
+                write(
+                    format!("{BRACKETED_PASTE_START}{prompt}{BRACKETED_PASTE_END}"),
+                    0,
+                ),
+                write("\r".to_string(), PASTE_THEN_ENTER_SUBMIT_DELAY_MS),
+            ],
+        },
+        _ => PromptInputWritesDto {
+            strategy: "stdin",
+            writes: vec![write(format!("{prompt}\r"), 0)],
+        },
     }
 }
 
@@ -699,6 +684,13 @@ pub(crate) fn detect_adapter_status(mut adapter: AdapterDto) -> AdapterDto {
 pub(crate) struct PreparedAdapterProbe {
     adapter: AdapterDto,
     launch_fingerprint: String,
+}
+
+#[cfg(test)]
+impl PreparedAdapterProbe {
+    pub(crate) fn launch_fingerprint(&self) -> &str {
+        &self.launch_fingerprint
+    }
 }
 
 pub(crate) fn prepare_adapter_probe(
@@ -1316,16 +1308,28 @@ pub(crate) fn run_adapter_command(
     Ok((success, output.trim().to_string()))
 }
 
+fn agent_model(id: &str, label: &str, efforts: &[&str]) -> AgentModelDto {
+    AgentModelDto {
+        id: id.to_string(),
+        label: label.to_string(),
+        description: None,
+        provider: None,
+        efforts: efforts.iter().map(|effort| effort.to_string()).collect(),
+        default_effort: None,
+        is_default: false,
+    }
+}
+
 pub(crate) fn discover_adapter_models(
     adapter_id: &str,
     executable: &str,
     cwd: Option<&str>,
-) -> Result<Value> {
+) -> Result<AgentModelCatalogDto> {
     let models = match adapter_id {
         "codex-cli" => discover_codex_models(executable, cwd)?,
         "claude-code" => ["default", "sonnet", "opus", "haiku"]
             .into_iter()
-            .map(|model| json!({ "id": model, "label": model, "efforts": ["low", "medium", "high", "xhigh", "max"] }))
+            .map(|model| agent_model(model, model, &["low", "medium", "high", "xhigh", "max"]))
             .collect(),
         "opencode" => {
             let (success, output) = run_adapter_command(
@@ -1361,25 +1365,23 @@ pub(crate) fn discover_adapter_models(
                         return None;
                     }
                     let efforts = if columns.get(4).copied() == Some("yes") {
-                        json!(["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+                        &["off", "minimal", "low", "medium", "high", "xhigh", "max"][..]
                     } else {
-                        json!(["off"])
+                        &["off"][..]
                     };
-                    Some(json!({
-                        "id": model,
-                        "label": format!("{provider}/{model}"),
-                        "provider": provider,
-                        "efforts": efforts,
-                    }))
+                    Some(AgentModelDto {
+                        provider: Some(provider.to_string()),
+                        ..agent_model(model, &format!("{provider}/{model}"), efforts)
+                    })
                 })
                 .collect()
         }
         _ => bail!("model discovery is not supported for adapter: {adapter_id}"),
     };
-    Ok(json!({ "models": models }))
+    Ok(AgentModelCatalogDto { models })
 }
 
-fn opencode_models_from_output(output: &str) -> Vec<Value> {
+fn opencode_models_from_output(output: &str) -> Vec<AgentModelDto> {
     let mut rest = output;
     let mut models = Vec::new();
     while let Some(start) = rest.find('{') {
@@ -1423,18 +1425,16 @@ fn opencode_models_from_output(output: &str) -> Vec<Value> {
         } else {
             efforts[0]
         };
-        models.push(json!({
-            "id": full_id,
-            "label": model["name"].as_str().unwrap_or(id),
-            "provider": provider,
-            "efforts": efforts,
-            "defaultEffort": default_effort,
-        }));
+        models.push(AgentModelDto {
+            provider: Some(provider.to_string()),
+            default_effort: Some(default_effort.to_string()),
+            ..agent_model(&full_id, model["name"].as_str().unwrap_or(id), &efforts)
+        });
     }
     models
 }
 
-fn discover_codex_models(executable: &str, cwd: Option<&str>) -> Result<Vec<Value>> {
+fn discover_codex_models(executable: &str, cwd: Option<&str>) -> Result<Vec<AgentModelDto>> {
     let (command, args) = resolve_adapter_command(executable, &["app-server".to_string()]);
     let mut command = hidden_command(command);
     command
@@ -1517,7 +1517,7 @@ fn discover_codex_models(executable: &str, cwd: Option<&str>) -> Result<Vec<Valu
     Ok(codex_models_from_response(&response))
 }
 
-fn codex_models_from_response(response: &Value) -> Vec<Value> {
+fn codex_models_from_response(response: &Value) -> Vec<AgentModelDto> {
     response["result"]["data"]
         .as_array()
         .into_iter()
@@ -1535,14 +1535,12 @@ fn codex_models_from_response(response: &Value) -> Vec<Value> {
                 .filter_map(|effort| effort["reasoningEffort"].as_str())
                 .filter(|effort| safe_agent_token(effort, 32))
                 .collect::<Vec<_>>();
-            Some(json!({
-                "id": id,
-                "label": model["displayName"].as_str().unwrap_or(id),
-                "description": model["description"].as_str(),
-                "efforts": efforts,
-                "defaultEffort": model["defaultReasoningEffort"].as_str(),
-                "isDefault": model["isDefault"].as_bool().unwrap_or(false),
-            }))
+            Some(AgentModelDto {
+                description: model["description"].as_str().map(str::to_string),
+                default_effort: model["defaultReasoningEffort"].as_str().map(str::to_string),
+                is_default: model["isDefault"].as_bool().unwrap_or(false),
+                ..agent_model(id, model["displayName"].as_str().unwrap_or(id), &efforts)
+            })
         })
         .collect()
 }
@@ -1755,9 +1753,9 @@ mod tests {
         }));
 
         assert_eq!(models.len(), 1);
-        assert_eq!(models[0]["id"], "gpt-visible");
-        assert_eq!(models[0]["defaultEffort"], "medium");
-        assert_eq!(models[0]["efforts"], json!(["low", "medium", "high"]));
+        assert_eq!(models[0].id, "gpt-visible");
+        assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
+        assert_eq!(models[0].efforts, ["low", "medium", "high"]);
     }
 
     #[test]
@@ -1770,10 +1768,10 @@ local/plain
         );
 
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0]["id"], "openai/reasoner");
-        assert_eq!(models[0]["efforts"], json!(["off", "medium", "high"]));
-        assert_eq!(models[0]["defaultEffort"], "medium");
-        assert_eq!(models[1]["efforts"], json!(["off"]));
+        assert_eq!(models[0].id, "openai/reasoner");
+        assert_eq!(models[0].efforts, ["off", "medium", "high"]);
+        assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
+        assert_eq!(models[1].efforts, ["off"]);
     }
 
     #[test]
