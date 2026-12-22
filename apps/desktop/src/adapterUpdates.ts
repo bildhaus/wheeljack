@@ -1,5 +1,5 @@
 import { callCore } from "./core";
-import type { AdapterUpdateExecution, AdapterUpdatePreview } from "./types";
+import type { AdapterUpdateExecution } from "./types";
 
 export interface AdapterUpdateOutcome {
   execution?: AdapterUpdateExecution;
@@ -9,7 +9,7 @@ export interface AdapterUpdateOutcome {
 export async function previewAndRunAdapterUpdates(
   confirm: (title: string, message: string, confirmLabel?: string) => Promise<boolean>,
 ): Promise<AdapterUpdateOutcome> {
-  const preview = await callCore<AdapterUpdatePreview>("adapter_update_preview", {});
+  const preview = await callCore("adapter_update_preview", {});
   if (!preview.updates.length || !preview.confirmationToken) {
     return {
       summary: preview.skipped.length
@@ -29,7 +29,7 @@ export async function previewAndRunAdapterUpdates(
     "Update all",
   );
   if (!confirmed) return { summary: "Adapter update canceled." };
-  const execution = await callCore<AdapterUpdateExecution>("adapter_update_execute", {
+  const execution = await callCore("adapter_update_execute", {
     confirmationToken: preview.confirmationToken,
   });
   const succeeded = execution.results.filter((result) => result.success).length;

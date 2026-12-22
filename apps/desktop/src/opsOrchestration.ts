@@ -400,7 +400,10 @@ export function parseOpsState(value?: JsonObject): OpsState {
   const cards = parsedCards.map((card) => {
     const legacyDoneLane = card.columnId === doneColumnId && card.taskLane && !card.taskLane.closedAt;
     const cleanupInProgress = Boolean(card.taskLane?.cleanup?.requiresIntegration);
-    const needsMigration = (reviewColumnIds.has(card.columnId) || legacyDoneLane) && !card.report && !cleanupInProgress;
+    // An agent that is blocked, asks a question or fails also waits in Review without a report.
+    const stillOwned = Boolean(card.reconciliation)
+      || card.assigneeIds.some((id) => !["", "completed", "done", "canceled", "exited", "disconnected"].includes(card.agentStatuses[id] ?? ""));
+    const needsMigration = (legacyDoneLane || (reviewColumnIds.has(card.columnId) && !stillOwned)) && !card.report && !cleanupInProgress;
     if (!needsMigration) return card;
     const timestamp = card.events?.at(-1)?.timestamp ?? card.completedAt ?? new Date(0).toISOString();
     const safeToReconcile = Boolean(legacyDoneLane || legacyReviewApproved(card));
@@ -591,8 +594,23 @@ export function mergeProjectSpecificationDocuments(
   };
 }
 
-function unchanged<T>(value: T, baseline: T | undefined): boolean {
-  return JSON.stringify(value) === JSON.stringify(baseline);
+/** Equal as JSON, whatever order the keys are in: the core writes them sorted. */
+function unchanged(value: unknown, baseline: unknown): boolean {
+  if (Object.is(value, baseline)) return true;
+  if (typeof value !== "object" || typeof baseline !== "object" || !value || !baseline) return false;
+  if (Array.isArray(value) !== Array.isArray(baseline)) return false;
+  const left = value as Record<string, unknown>;
+  const right = baseline as Record<string, unknown>;
+  return [...new Set([...Object.keys(left), ...Object.keys(right)])].every((key) => unchanged(left[key], right[key]));
+}
+
+/** Takes each key from the side that changed it, and from `ours` when both did. */
+function mergeKeys<T extends object>(base: T | undefined, ours: T | undefined, theirs: T | undefined): T {
+  const [from, left, right] = [base, ours, theirs].map((value) => (value ?? {}) as Record<string, unknown>);
+  return Object.fromEntries([...new Set([...Object.keys(right), ...Object.keys(left)])].flatMap((key) => {
+    const value = unchanged(left[key], from[key]) ? right[key] : left[key];
+    return value === undefined ? [] : [[key, value]];
+  })) as T;
 }
 
 function cardTimestamp(card: OpsCard): string {
@@ -603,7 +621,7 @@ function cardTimestamp(card: OpsCard): string {
     ?? "";
 }
 
-/** Three-way merge used when another wheeljack window saved the same Plan. */
+/** Three-way merge of a Plan edited here with one the core, or another window, saved. */
 export function mergeConcurrentOpsState(
   baseline: OpsState,
   local: OpsState,
@@ -622,17 +640,17 @@ export function mergeConcurrentOpsState(
     if (!theirs) return base && unchanged(ours, base) ? [] : [ours];
     if (unchanged(ours, base)) return [theirs];
     if (unchanged(theirs, base)) return [ours];
-    const newer = cardTimestamp(ours) >= cardTimestamp(theirs) ? ours : theirs;
-    const older = newer === ours ? theirs : ours;
+    const [newer, older] = cardTimestamp(ours) >= cardTimestamp(theirs) ? [ours, theirs] : [theirs, ours];
     const events = [...(older.events ?? []), ...(newer.events ?? [])]
       .filter((event, index, all) => all.findIndex((candidate) => candidate.id === event.id) === index)
-      .sort((left, right) => left.timestamp.localeCompare(right.timestamp));
+      .sort((left, right) => left.timestamp.localeCompare(right.timestamp))
+      .slice(-80);
     return [{
-      ...older,
-      ...newer,
-      assigneeIds: [...new Set([...(older.assigneeIds ?? []), ...(newer.assigneeIds ?? [])])],
-      agentStatuses: { ...older.agentStatuses, ...newer.agentStatuses },
-      agentFiles: { ...older.agentFiles, ...newer.agentFiles },
+      ...mergeKeys(base, newer, older),
+      // Two agents must never own one task: whoever was saved first keeps it.
+      assigneeIds: unchanged(theirs.assigneeIds, base?.assigneeIds) ? ours.assigneeIds : theirs.assigneeIds,
+      agentStatuses: mergeKeys(base?.agentStatuses, newer.agentStatuses, older.agentStatuses),
+      agentFiles: mergeKeys(base?.agentFiles, newer.agentFiles, older.agentFiles),
       events,
     }];
   });
@@ -650,5 +668,6 @@ export function mergeConcurrentOpsState(
     prd: choose(local.prd, remote.prd, baseline.prd),
     tdd: choose(local.tdd, remote.tdd, baseline.tdd),
     agentLabels: { ...remote.agentLabels, ...local.agentLabels },
+    eventCursors: choose(local.eventCursors, remote.eventCursors, baseline.eventCursors),
   };
 }

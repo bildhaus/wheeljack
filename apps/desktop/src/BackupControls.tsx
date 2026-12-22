@@ -18,7 +18,7 @@ export function BackupControls() {
   const reportError = (cause: unknown) => setStatus(cause instanceof Error ? cause.message : String(cause));
   useEffect(() => {
     let active = true;
-    void callCore<{ pending: boolean; error?: string }>("state_bundle_status", {}).then((result) => {
+    void callCore("state_bundle_status", {}).then((result) => {
       if (!active) return;
       setStaged(result.pending);
       if (result.error) setStatus(result.error);
@@ -34,13 +34,13 @@ export function BackupControls() {
       const parent = await open({ directory: true, multiple: false, title: restore ? "Choose a wheeljack backup folder" : "Choose where to save the backup folder" });
       if (typeof parent !== "string") return;
       if (restore) {
-        const preview = await callCore<BackupPreview>("state_bundle_preview", { path: parent });
+        const preview = await callCore("state_bundle_preview", { path: parent });
         setSelection({ path: parent, preview });
       } else {
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
         const path = `${parent.replace(/[\\/]$/, "")}/wheeljack-backup-${stamp}`;
         setStatus("Exporting workspace state and attachments…");
-        const preview = await callCore<BackupPreview>("state_bundle_export", { path });
+        const preview = await callCore("state_bundle_export", { path });
         setStatus(`Backup saved to ${path} (${preview.attachmentCount} attachments). Keep the whole folder together.`);
       }
     } catch (cause) { reportError(cause); }

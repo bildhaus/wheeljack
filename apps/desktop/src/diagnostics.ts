@@ -8,6 +8,7 @@ export function createDiagnosticsReport({
   runtimes,
   startupRecovery,
   adapterEnvironment,
+  recentErrors,
 }: {
   version?: string;
   platform?: string;
@@ -16,6 +17,8 @@ export function createDiagnosticsReport({
   runtimes: PaneRuntime[];
   startupRecovery?: StartupRecoveryState;
   adapterEnvironment?: AdapterEnvironment;
+  /** Lines from the core's failure log, which redacts them before they are stored. */
+  recentErrors?: string[];
 }): string {
   const byStatus = Object.fromEntries(
     [...new Set(runtimes.map((runtime) => runtime.status))]
@@ -55,5 +58,6 @@ export function createDiagnosticsReport({
       } : undefined,
     })),
     sessions: { total: runtimes.length, byStatus },
+    recentErrors,
   }, null, 2);
 }

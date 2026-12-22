@@ -1,4 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { ShellSurface } from "./ParitySurfaces";
+
+/** The lens restarts only when a project surface opens after Home. */
+export function shouldReloadStickerLens(surface: ShellSurface, hasProject: boolean, reloadPending: boolean): boolean {
+  return reloadPending && hasProject && (surface === "terminal" || surface === "ops");
+}
 
 const STICKER_SPECS = [
   ["wj-1", 1.63], ["wj-2", 1.325], ["wj-3", 1.908], ["wj-4", 0.857], ["wj-5", 3.98],

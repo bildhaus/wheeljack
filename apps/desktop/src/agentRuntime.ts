@@ -45,14 +45,6 @@ export function isTerminalSessionStatus(status: string): boolean {
   return ["completed", "failed", "disconnected", "canceled", "exited"].includes(status);
 }
 
-export function shouldAutoCloseTaskAgent(
-  autoClose: boolean,
-  runtimeStatus?: string,
-  taskColumnRole?: string,
-): boolean {
-  return autoClose && (runtimeStatus === "completed" || taskColumnRole === "done");
-}
-
 export function appendPendingAgentUserMessage(
   messages: AgentMessage[],
   next: AgentMessage,

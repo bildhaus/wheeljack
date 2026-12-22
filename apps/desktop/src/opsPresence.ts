@@ -294,27 +294,6 @@ export function opsCanCompleteWithOverride(card: OpsCard): boolean {
   return !card.taskLane && !card.verificationCommand?.trim();
 }
 
-export function opsVerificationCompletion(
-  canceled: boolean,
-  exitCode: number | undefined,
-  snapshotId: string | undefined,
-  endedAt: string,
-): Pick<NonNullable<OpsCard["verificationRun"]>, "status" | "endedAt" | "exitCode" | "snapshotId" | "message"> {
-  if (canceled) return { status: "canceled", endedAt, exitCode, snapshotId: undefined, message: "Verification canceled." };
-  if (exitCode === 0 && snapshotId) return { status: "passed", endedAt, exitCode, snapshotId, message: "Verification passed." };
-  return {
-    status: "failed",
-    endedAt,
-    exitCode,
-    snapshotId: undefined,
-    message: exitCode === 0
-      ? "Verification failed because its Git snapshot could not be captured."
-      : exitCode === undefined
-        ? "Verification ended without an exit code."
-        : `Verification failed with exit code ${exitCode}.`,
-  };
-}
-
 export function opsAgentPresence(cards: OpsCard[], runtimes: PaneRuntime[], activeColumnIds: ReadonlySet<string>) {
   const runtimeById = new Map(runtimes.map((runtime) => [runtime.nodeId, runtime]));
   const assigned = new Set<string>();

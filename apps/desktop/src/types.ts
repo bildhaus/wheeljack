@@ -35,16 +35,7 @@ export interface AdapterEnvironment {
   warning?: string;
 }
 
-export interface CoreStatus {
-  platform: string;
-  version: string;
-  appDataDir: string;
-  updateDir: string;
-  testMode: boolean;
-  recoveredSessions: number;
-  migrated: boolean;
-  startupRecovery: StartupRecoveryState;
-}
+export type CoreStatus = Wire.CoreStatusDto;
 
 export type StartupRecoveryState = Wire.StartupRecoveryState;
 
@@ -111,13 +102,11 @@ export type AdapterUpdatePlan = Wire.AdapterUpdatePlan;
 
 export type AdapterUpdateSkip = Wire.AdapterUpdateSkip;
 
-export type AdapterUpdatePreview = Wire.AdapterUpdateCatalog & { confirmationToken?: string; requiresConfirmation: boolean };
+export type AdapterUpdatePreview = Wire.AdapterUpdatePreviewDto;
 
 export type AdapterUpdateResult = Wire.AdapterUpdateResult;
 
-export interface AdapterUpdateExecution {
-  results: AdapterUpdateResult[];
-}
+export type AdapterUpdateExecution = Wire.AdapterUpdateExecutionDto;
 
 export interface AgentProfile {
   adapterId: string;
@@ -154,34 +143,13 @@ export interface BotSnapshot {
 
 export type SessionTranscriptPage = Wire.SessionTranscriptPageDto;
 
-export interface AgentModelOption {
-  id: string;
-  label: string;
-  description?: string;
-  provider?: string;
-  efforts: AgentEffort[];
-  defaultEffort?: AgentEffort;
-  isDefault?: boolean;
-}
+export type AgentModelOption = Narrow<Wire.AgentModelDto, { efforts: AgentEffort[]; defaultEffort?: AgentEffort }>;
 
-export interface AgentModelCatalog {
-  models: AgentModelOption[];
-}
+export type AgentModelCatalog = Narrow<Wire.AgentModelCatalogDto, { models: AgentModelOption[] }>;
 
-export interface ActivityEvent {
-  id: number;
-  sessionId: string;
-  seq: number;
-  kind: string;
-  status: string;
-  message: string;
-  payload: JsonObject;
-  isRead: boolean;
-  createdAt: string;
-  nodeId?: string;
-  nodeTitle?: string;
-  adapterId?: string;
-}
+/** The node fields are optional here: the shell also reads events saved without them. */
+export type ActivityEvent = Omit<Wire.ActivityEventDto, "nodeId" | "nodeTitle" | "adapterId">
+  & Partial<Pick<Wire.ActivityEventDto, "nodeId" | "nodeTitle" | "adapterId">>;
 
 export type GitStatus = Wire.GitStatusDto;
 
@@ -528,6 +496,7 @@ export interface AgentMessage {
   choices?: AgentInteractionChoice[];
 }
 
+/** The part of `AgentProtocolParseDto` the shell reads. */
 export interface AgentParseResult {
   events: Array<{ type: string; sequence?: number; text?: string; title?: string; interactionId?: string }>;
   messages: AgentMessage[];
