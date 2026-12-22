@@ -1,7 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi } from "vitest";
-import { ReviewDrawerSurface } from "./ParitySurfaces";
+import { ReviewDrawerSurface } from "./ShellPanels";
 import type { OpsCard } from "./types";
 
 test("shows worker evidence and exposes a repair action only for an intervention", () => {

@@ -1,9 +1,9 @@
 // `callCore` is checked at compile time against types generated from the core:
-// the command must be one `Core::dispatch` handles, and a typed command's payload
-// and response come from its Rust request and response types. `tsc -b` verifies
+// the command must be one the core declares, and its payload and response come from
+// its Rust request and response types. `tsc -b` verifies
 // the expectations below; the function is never called.
 import { callCore } from "./core";
-import type { TerminalSearchResult } from "./types";
+import type { PromptDelivery, TerminalSearchResult } from "./types";
 
 function compileTimeChecks() {
   // @ts-expect-error the core does not dispatch this command
@@ -12,13 +12,14 @@ function compileTimeChecks() {
   void callCore("terminal_search", { sessionId: "session" });
   // @ts-expect-error `sessionId` is a string
   void callCore("terminal_viewport", { sessionId: 7, displayOffset: 0 });
-  // @ts-expect-error a typed command's response type is not the caller's to choose
-  void callCore<string>("terminal_search", { sessionId: "session", query: "needle" });
+  // @ts-expect-error a request is sent under `req`
+  void callCore("route_execute", { workspaceId: "canvas" });
 
   const typed: Promise<TerminalSearchResult> = callCore("terminal_search", { sessionId: "session", query: "needle" });
-  // Untyped commands still take the caller's word for the response.
-  const untyped: Promise<{ ok: boolean }> = callCore<{ ok: boolean }>("settings_export", {});
-  return [typed, untyped];
+  const narrowed: Promise<PromptDelivery[]> = callCore("session_prompt_list", { sessionId: "session" });
+  // @ts-expect-error the response type is not the caller's to choose
+  const wrong: Promise<{ ok: boolean }> = callCore("settings_export", {});
+  return [typed, narrowed, wrong];
 }
 
 test("callCore's compile-time contract is part of the type check", () => {

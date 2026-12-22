@@ -30,7 +30,6 @@ import {
   opsVerificationPassed,
   opsVerificationProgress,
   opsVerificationApproval,
-  opsVerificationCompletion,
   opsVerificationStaleReason,
   opsWaitingRelationships,
   opsWouldCreateDependencyCycle,
@@ -529,14 +528,6 @@ describe("ops presence", () => {
         baseCommit: "base",
       },
     })).toBe(false);
-  });
-
-  it("completes verification as canceled, failed, passed, or snapshot-failed", () => {
-    const endedAt = "2026-08-03T10:01:00Z";
-    expect(opsVerificationCompletion(true, 1, undefined, endedAt)).toMatchObject({ status: "canceled", exitCode: 1 });
-    expect(opsVerificationCompletion(false, 2, undefined, endedAt)).toMatchObject({ status: "failed", exitCode: 2 });
-    expect(opsVerificationCompletion(false, 0, "snapshot", endedAt)).toMatchObject({ status: "passed", exitCode: 0, snapshotId: "snapshot" });
-    expect(opsVerificationCompletion(false, 0, undefined, endedAt)).toMatchObject({ status: "failed", exitCode: 0, snapshotId: undefined });
   });
 
   it("shares agent attention reasons with terminal surfaces", () => {

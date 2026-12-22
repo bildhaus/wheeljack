@@ -1,8 +1,5 @@
-import {
-  applyOpsOrchestration,
-  parseOpsState,
-  rollbackOptimisticOpsAgentStart,
-} from "./App";
+import { applyOpsOrchestration, rollbackOptimisticOpsAgentStart } from "./opsCoordination";
+import { parseOpsState } from "./opsOrchestration";
 
 test("moves a task immediately while its fresh agent starts and rolls back a failed launch", () => {
   const before = parseOpsState({

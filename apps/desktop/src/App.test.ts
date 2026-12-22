@@ -1,55 +1,54 @@
-import { adapterProbe, coordinationEvent } from "./testFixtures";
+import { adapterProbe } from "./testFixtures";
+import { parseProjectDocumentDiff } from "./ProjectDocumentReviewDialog";
+import { cachedAgentModels } from "./agentModels";
 import {
-  appendPendingAgentUserMessage,
-  agentLaunchArgs,
-  agentLaunchConfig,
-  agentProjectAccessConfig,
-  agentReadinessArgs,
-  supportsAskIntent,
-  agentStatusAfterInteraction,
-  agentRuntimeCapabilities,
   agentTaskCardsFromProposal,
-  applyCoordinationEvents,
-  applyOpsOrchestration,
-  applyOpsPauseRequest,
-  cachedAgentModels,
-  defaultAgentProfiles,
-  dedupeActivity,
-  desktopOnboardingStep,
-  hydratedRuntimeStatus,
-  isSuccessfulOnboardingTurn,
-  kanbanVerificationContractIssues,
-  mergeAgentProjectDocumentProposal,
-  mergeAgentMessages,
-  mergeConcurrentOpsState,
-  mergeProjectDocuments,
-  nodeTranscript,
-  nodeHistorySessionId,
-  normalizeLegacyWindowsPreferences,
-  normalizeOpsAgentIdentities,
-  normalizeUiFont,
-  opsAgentAliases,
-  parseOpsState,
   parseAgentControlRequests,
   parseAgentTaskCardProposals,
   parseOpsDecompositionProposal,
   parseOpsTaskContractProposal,
-  parseOpsTaskReportHandoff,
-  parseProjectDocumentDiff,
   parseProjectDocumentProposal,
   parseProjectDocumentProposals,
-  preferencesFromSettings,
-  preferredCodingAdapterId,
+} from "./agentProposals";
+import {
+  agentRuntimeCapabilities,
+  agentStatusAfterInteraction,
+  appendPendingAgentUserMessage,
+  hydratedRuntimeStatus,
+  isSuccessfulOnboardingTurn,
+  mergeAgentMessages,
   reconcileParsedAgentMessages,
-  renderKanban,
-  resolveDesktopOnboardingVersion,
-  selectedAgentAdapterIdFromSettings,
   setAgentInteractionState,
+} from "./agentRuntime";
+import {
+  agentLaunchArgs,
+  agentLaunchConfig,
+  agentProjectAccessConfig,
+  agentReadinessArgs,
+  defaultAgentProfiles,
   staleAdapterAfterProfileChange,
-  terminalFrameRuntimeStatus,
+  supportsAskIntent,
+} from "./agentSettings";
+import {
+  kanbanVerificationContractIssues,
+  mergeConcurrentOpsState,
+  mergeProjectDocuments,
+  parseOpsState,
+  renderKanban,
+} from "./opsOrchestration";
+import { preferredCodingAdapterId, selectedAgentAdapterIdFromSettings } from "./shell/adapters";
+import { desktopOnboardingStep, resolveDesktopOnboardingVersion } from "./shell/onboarding";
+import { terminalFrameRuntimeStatus } from "./shell/panes";
+import { mergeAgentProjectDocumentProposal } from "./shell/projectDocuments";
+import { dedupeActivity, nodeHistorySessionId, nodeTranscript } from "./shell/transcripts";
+import {
+  normalizeLegacyWindowsPreferences,
+  normalizeUiFont,
+  preferencesFromSettings,
   utilityPanelSelection,
-} from "./App";
+} from "./uiPreferences";
 import { groupAgentMessages } from "./AgentChat";
+import { appendOpsTaskEvent, applyOpsOrchestration, applyOpsPauseRequest, normalizeOpsAgentIdentities, opsAgentAliases } from "./opsCoordination";
 import { opsActiveFileConflicts, opsFileConflictNeedsAttention } from "./opsPresence";
 import { humanizeFloorAttentionDetail, normalizeFloorRailWidth, opsCanReturnDirectlyToReady, panelResizeResult, projectEmptyTypewriterDelays } from "./ParitySurfaces";
 
@@ -408,25 +407,10 @@ test("canonicalizes coordination callsigns to pane identities", () => {
   });
 
   const normalized = normalizeOpsAgentIdentities(current, aliases);
-  const updated = applyCoordinationEvents(normalized, {
-    events: [coordinationEvent({
-      id: "event-1",
-      taskId: "task-1",
-      task: "Identity",
-      callsign: "Pi 2",
-      status: "completed",
-      expectedFiles: [],
-      timestamp: "2026-07-23T12:00:00Z",
-    })],
-    cursors: { "Pi 2": 1 },
-    warnings: [],
-  }, aliases);
 
-  expect(Object.keys(updated.cards[0].agentStatuses)).toEqual(["node-claude", "node-pi"]);
-  expect(updated.cards[0].agentStatuses).toEqual({ "node-claude": "completed", "node-pi": "completed" });
-  expect(updated.cards[0].agentFiles?.["node-claude"]).toEqual(["src/App.tsx", "src/types.ts"]);
-  expect(updated.cards[0].events?.[0].callsign).toBe("node-pi");
-  expect(updated.agentLabels).toEqual({ "node-pi": "Pi 2" });
+  expect(normalized.cards[0].agentStatuses).toEqual({ "node-claude": "completed", "node-pi": "needs_input" });
+  expect(normalized.cards[0].agentFiles?.["node-claude"]).toEqual(["src/App.tsx", "src/types.ts"]);
+  expect(normalized.agentLabels).toEqual({ "node-pi": "Pi 2" });
 });
 
 test("migrates only the former bundled UI font defaults", () => {
@@ -851,131 +835,6 @@ test("deduplicates and bounds activity newest-first", () => {
   expect(deduped.filter((item) => item.id === 10)).toHaveLength(1);
 });
 
-test("applies coordination events without changing unrelated cards", () => {
-  const current = parseOpsState({
-    version: 2,
-    cards: [
-      {
-        id: "task-1",
-        title: "Terminal parity",
-        columnId: "queued",
-        agentStatuses: { alpha: "running", beta: "running" },
-      },
-      { id: "task-2", title: "Unrelated", columnId: "queued" },
-    ],
-    eventCursors: { before: 2 },
-  });
-
-  const active = applyCoordinationEvents(current, {
-    events: [
-      coordinationEvent({
-        id: "event-1",
-        taskId: "task-1",
-        task: "Terminal parity",
-        callsign: "alpha",
-        status: "in_progress",
-        expectedFiles: ["TerminalSurface.tsx"],
-        note: "Rendering frames",
-        runId: "run-1",
-        progress: {
-          runId: "run-1",
-          updatedAt: "2026-07-23T12:00:00Z",
-          currentStepId: "render",
-          steps: [{ id: "render", label: "Render frames", state: "running" }],
-        },
-        timestamp: "2026-07-23T12:00:00Z",
-      }),
-    ],
-    cursors: { alpha: 3 },
-    warnings: [],
-  });
-  const review = applyCoordinationEvents(active, {
-    events: [
-      coordinationEvent({
-        id: "event-2",
-        taskId: "task-1",
-        task: "Terminal parity",
-        callsign: "beta",
-        status: "blocked",
-        expectedFiles: [],
-        note: "Needs review",
-        timestamp: "2026-07-23T12:01:00Z",
-      }),
-    ],
-    cursors: { alpha: 3, beta: 1 },
-    warnings: [],
-  });
-
-  expect(active.cards[0]).toMatchObject({
-    columnId: "active",
-    agentStatuses: { alpha: "in_progress", beta: "running" },
-    expectedFiles: ["TerminalSurface.tsx"],
-    lastNote: "Rendering frames",
-    runProgress: { runId: "run-1", currentStepId: "render" },
-  });
-  expect(active.cards[0].events?.at(-1)).toMatchObject({ status: "in_progress", runId: "run-1" });
-  expect(review.cards[0]).toMatchObject({
-    columnId: "review",
-    agentStatuses: { alpha: "in_progress", beta: "blocked" },
-    lastNote: "Needs review",
-  });
-  expect(review.cards[1]).toEqual(current.cards[1]);
-  expect(review.eventCursors).toEqual({ alpha: 3, beta: 1 });
-});
-
-test("turns completed worker coordination into a durable report queued for reconciliation", () => {
-  const current = parseOpsState({
-    version: 2,
-    cards: [
-      {
-        id: "task-1",
-        title: "Ship",
-        columnId: "active",
-        agentStatuses: { alpha: "running", beta: "running" },
-      },
-    ],
-  });
-
-  const result = applyCoordinationEvents(current, {
-    events: [
-      coordinationEvent({
-        id: "event-1",
-        taskId: "task-1",
-        task: "Ship",
-        callsign: "alpha",
-        status: "done",
-        expectedFiles: [],
-        timestamp: "2026-07-23T12:00:00Z",
-      }),
-      coordinationEvent({
-        id: "event-2",
-        taskId: "task-1",
-        task: "Ship",
-        callsign: "beta",
-        status: "done",
-        expectedFiles: [],
-        handoff: "Implemented the feature.\nwheeljack.report {\"summary\":\"Feature shipped\",\"checks\":[\"bun run test — passed\"],\"risks\":[]}",
-        timestamp: "2026-07-23T12:01:00Z",
-      }),
-    ],
-    cursors: { alpha: 1, beta: 1 },
-    warnings: [],
-  });
-
-  expect(result.cards[0]).toMatchObject({
-    columnId: "review",
-    report: {
-      status: "reported",
-      summary: "Feature shipped",
-      evidence: "Implemented the feature.",
-      checks: ["bun run test — passed"],
-      risks: [],
-      reportedAt: "2026-07-23T12:01:00Z",
-    },
-    reconciliation: { status: "queued", attempts: 0 },
-  });
-});
-
 test("holds unverified legacy review cards for explicit recovery", () => {
   const state = parseOpsState({
     version: 2,
@@ -1082,113 +941,6 @@ test("recovers interrupted reconciliation as a safe retry", () => {
     reason: "error",
     attempts: 1,
   });
-});
-
-test("accepts only explicit worker-reported checks", () => {
-  expect(parseOpsTaskReportHandoff("Tests are probably fine.")).toEqual({
-    summary: "",
-    checks: [],
-    risks: [],
-    evidence: "Tests are probably fine.",
-  });
-  expect(parseOpsTaskReportHandoff(
-    "Verified locally.\nwheeljack.report {\"summary\":\"Ready\",\"checks\":[\"bun run test — 24 passed\"],\"risks\":[\"Windows only\"]}",
-  )).toEqual({
-    summary: "Ready",
-    checks: ["bun run test — 24 passed"],
-    risks: ["Windows only"],
-    evidence: "Verified locally.",
-  });
-});
-
-test("keeps a running cleanup agent out of the ordinary Active lane", () => {
-  const current = parseOpsState({
-    version: 2,
-    columns: [
-      { id: "queued", title: "Ready", role: "queued" },
-      { id: "active", title: "Active", role: "active" },
-      { id: "review", title: "Review", role: "review" },
-      { id: "done", title: "Done", role: "done" },
-    ],
-    cards: [{
-      id: "cleanup-task",
-      title: "Cleanup",
-      columnId: "done",
-      assigneeIds: ["cleanup-agent"],
-      agentStatuses: { "cleanup-agent": "assigned" },
-      taskLane: {
-        kind: "git-worktree",
-        worktreePath: "C:\\repo-task",
-        cwd: "C:\\repo-task",
-        branch: "wheeljack/task-cleanup",
-        baseCommit: "base",
-        cleanup: {
-          action: "remove",
-          status: "resolving",
-          requestedAt: "2026-07-23T12:00:00Z",
-          requiresIntegration: true,
-        },
-      },
-      events: [{
-        id: "manual:maintenance:2026-07-23T12:00:00Z:cleanup-agent",
-        kind: "assignment",
-        timestamp: "2026-07-23T12:00:00Z",
-        message: "Assigned cleanup agent",
-        targetId: "cleanup-agent",
-      }],
-    }],
-  });
-
-  const result = applyCoordinationEvents(current, {
-    events: [coordinationEvent({
-      id: "cleanup-running",
-      taskId: "cleanup-task",
-      task: "Cleanup",
-      callsign: "cleanup-agent",
-      status: "running",
-      expectedFiles: [],
-      timestamp: "2026-07-23T12:00:01Z",
-    })],
-    cursors: { "cleanup-agent": 1 },
-    warnings: [],
-  });
-
-  expect(result.cards[0].columnId).toBe("done");
-});
-
-test("persists a deduplicated coordination timeline and elapsed boundaries", () => {
-  const current = parseOpsState({
-    version: 2,
-    cards: [{ id: "task-1", title: "Timeline", columnId: "queued" }],
-  });
-  const response = {
-    events: [coordinationEvent({
-      id: "event-1",
-      taskId: "task-1",
-      task: "Timeline",
-      callsign: "claude",
-      status: "in_progress",
-      expectedFiles: ["src/App.tsx"],
-      note: "Implementing the reducer",
-      timestamp: "2026-07-23T12:00:00Z",
-    })],
-    cursors: { claude: 1 },
-    warnings: [],
-  };
-
-  const first = applyCoordinationEvents(current, response);
-  const duplicate = applyCoordinationEvents(first, response);
-
-  expect(duplicate.cards[0]).toMatchObject({
-    startedAt: "2026-07-23T12:00:00Z",
-    expectedFiles: ["src/App.tsx"],
-    events: [{
-      id: "event-1",
-      kind: "assignment",
-      message: "Implementing the reducer",
-    }],
-  });
-  expect(duplicate.cards[0].events).toHaveLength(1);
 });
 
 test("applies semantic task orchestration without raw column offsets", () => {
@@ -1332,26 +1084,10 @@ test("requests a pause without committing state until the agent reports paused",
   });
   expect(requested.cards[0].paused).not.toBe(true);
 
-  const paused = applyCoordinationEvents(requested, {
-    events: [coordinationEvent({
-      id: "event-paused",
-      taskId: "task-1",
-      task: "Pause safely",
-      callsign: "claude",
-      status: "paused",
-      expectedFiles: [],
-      note: "Progress saved and work paused",
-      timestamp: "2026-07-23T12:06:00Z",
-    })],
-    cursors: { claude: 1 },
-    warnings: [],
-  });
-  expect(paused.cards[0]).toMatchObject({
-    columnId: "queued",
-    paused: true,
-    pausedAt: "2026-07-23T12:06:00Z",
-    agentStatuses: { claude: "paused" },
-  });
+  // What the core records once the agent confirms it has paused.
+  const paused = { ...requested, cards: requested.cards.map((card) => appendOpsTaskEvent({
+    ...card, columnId: "queued", paused: true, pausedAt: "2026-07-23T12:06:00Z", agentStatuses: { claude: "paused" },
+  }, { id: "event-paused", kind: "pause", timestamp: "2026-07-23T12:06:00Z", message: "Progress saved and work paused" })) };
   expect(applyOpsOrchestration(paused, "task-1", "resume", "claude", "Claude Code 1", "2026-07-23T12:10:00Z").cards[0]).toMatchObject({
     columnId: "active",
     assigneeIds: ["claude"],
@@ -1390,32 +1126,7 @@ test("preserves user turns while replacing streamed agent messages", () => {
   expect(mergeAgentMessages([user, streaming], [completed, completed])).toEqual([user, completed]);
 });
 
-test("preserves structured reviewer verdicts from coordination handoffs", () => {
-  const current = parseOpsState({
-    version: 2,
-    cards: [{ id: "task-review", title: "Review", columnId: "review" }],
-  });
-  const reviewed = applyCoordinationEvents(current, {
-    events: [coordinationEvent({
-      id: "reviewer.ndjson:2",
-      taskId: "task-review",
-      task: "Review",
-      callsign: "reviewer",
-      status: "completed",
-      expectedFiles: [],
-      note: "Review complete",
-      handoff: "REVIEW VERDICT: REQUEST CHANGES\nMissing coverage.",
-      timestamp: "2026-07-23T12:00:00Z",
-    })],
-    cursors: { reviewer: 2 },
-    warnings: [],
-  });
-
-  expect(reviewed.cards[0].lastNote).toContain("REVIEW VERDICT: REQUEST CHANGES");
-  expect(reviewed.cards[0].events?.at(-1)?.message).toContain("REVIEW VERDICT: REQUEST CHANGES");
-});
-
-test("backfills a legacy task contract from its worker's completion handoff", () => {
+test("accepts only complete task contract proposals", () => {
   const directive = 'wheeljack.ops_contract {"taskId":"legacy-task","definitionOfDone":"Shortcut settings persist after restart","constraints":"Preserve existing bindings","verificationCommand":"bun run test"}';
   expect(parseOpsTaskContractProposal(directive)).toEqual({
     taskId: "legacy-task",
@@ -1424,44 +1135,6 @@ test("backfills a legacy task contract from its worker's completion handoff", ()
     verificationCommand: "bun run test",
   });
   expect(parseOpsTaskContractProposal('wheeljack.ops_contract {"taskId":"legacy-task","definitionOfDone":"","verificationCommand":""}')).toBeUndefined();
-
-  const state = parseOpsState({
-    version: 2,
-    cards: [{ id: "legacy-task", title: "Legacy task", columnId: "active" }],
-  });
-  state.cards[0].verificationRun = {
-    sessionId: "verification-old",
-    command: "old command",
-    worktreePath: "C:\\repo-task",
-    cwd: "C:\\repo-task",
-    baseCommit: "a".repeat(40),
-    status: "passed",
-    startedAt: "2026-08-08T11:00:00Z",
-  };
-  const completed = applyCoordinationEvents(state, {
-    events: [coordinationEvent({
-      id: "worker.ndjson:2",
-      taskId: "legacy-task",
-      task: "Legacy task",
-      callsign: "worker",
-      status: "completed",
-      expectedFiles: ["src/shortcuts.ts"],
-      handoff: `${directive}\nImplemented persistence and ran the focused suite.`,
-      timestamp: "2026-08-08T12:00:00Z",
-    })],
-    cursors: { worker: 2 },
-    warnings: [],
-  });
-
-  expect(completed.cards[0]).toMatchObject({
-    columnId: "review",
-    definitionOfDone: "Shortcut settings persist after restart",
-    constraints: "Preserve existing bindings",
-    verificationCommand: "bun run test",
-    verificationRun: undefined,
-    lastNote: "Implemented persistence and ran the focused suite.",
-  });
-  expect(completed.cards[0].events?.at(-1)?.message).toBe("Implemented persistence and ran the focused suite.");
 });
 
 test("parses project-document previews into file and line changes", () => {
@@ -1576,4 +1249,46 @@ test("three-way merges concurrent Plan edits without dropping either task", () =
 
   const merged = mergeConcurrentOpsState(baseline, local, remote);
   expect(merged.cards.map((card) => card.id)).toEqual(["base", "local", "remote"]);
+});
+
+test("a merge keeps an edit made here beside progress the core saved, whatever the key order", () => {
+  const baseline = parseOpsState({
+    version: 2,
+    eventCursors: { "atlas.ndjson": 1 },
+    cards: [{ id: "task", columnId: "queued", title: "Task", detail: "", assignee: "Unassigned", priority: "normal", assigneeIds: [], agentStatuses: {}, expectedFiles: [], lastNote: "" }],
+  });
+  const [card] = baseline.cards;
+  const local = { ...baseline, cards: [{ ...card, title: "Renamed here" }] };
+  const sorted = Object.fromEntries(Object.entries({
+    ...card, columnId: "active", assigneeIds: ["atlas"], agentStatuses: { atlas: "running" }, startedAt: "2026-07-23T12:00:00Z",
+  }).sort(([left], [right]) => left.localeCompare(right))) as unknown as typeof card;
+  const merged = mergeConcurrentOpsState(baseline, local, { ...baseline, eventCursors: { "atlas.ndjson": 4 }, cards: [sorted] });
+  expect(merged.cards[0]).toMatchObject({ title: "Renamed here", columnId: "active", assigneeIds: ["atlas"], agentStatuses: { atlas: "running" } });
+  expect(merged.eventCursors).toEqual({ "atlas.ndjson": 4 });
+
+  const untouched = mergeConcurrentOpsState({ ...baseline, cards: [sorted] }, { ...baseline, cards: [{ ...card, ...sorted }] }, { ...baseline, cards: [] });
+  expect(untouched.cards).toEqual([]);
+});
+
+test("when a person and the core start the same task, only the agent saved first owns it", () => {
+  const baseline = parseOpsState({
+    version: 2,
+    cards: [{ id: "task", columnId: "queued", title: "Task", detail: "", assignee: "Unassigned", priority: "normal", assigneeIds: [], agentStatuses: {}, expectedFiles: [], lastNote: "" }],
+  });
+  const local = applyOpsOrchestration(baseline, "task", "assign", "here", "Atlas", "2026-07-23T12:00:01Z");
+  const remote = applyOpsOrchestration(baseline, "task", "assign", "core", "Vega", "2026-07-23T12:00:00Z");
+  expect(mergeConcurrentOpsState(baseline, local, remote).cards[0].assigneeIds).toEqual(["core"]);
+});
+
+test("a task in Review that an agent still owns is not mistaken for one from an old version", () => {
+  const card = (status: string) => parseOpsState({
+    version: 2,
+    columns: [{ id: "review", title: "Review", role: "review" }],
+    cards: [{ id: "task", title: "Task", columnId: "review", assignee: "Atlas", assigneeIds: ["node"], agentStatuses: { node: status } }],
+  }).cards[0];
+  for (const status of ["blocked", "needs_input", "failed"]) {
+    expect(card(status)).toMatchObject({ assigneeIds: ["node"], agentStatuses: { node: status } });
+    expect(card(status).report).toBeUndefined();
+  }
+  expect(card("completed")).toMatchObject({ assigneeIds: [], report: { agentId: "node" } });
 });
