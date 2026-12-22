@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { vi } from "vitest";
 import { callCore } from "./core";
 import { loadHistoryTranscript, mergeHistoryPage } from "./historyTranscript";
-import { TranscriptDrawerSurface } from "./ParitySurfaces";
+import { TranscriptDrawerSurface } from "./ShellPanels";
 import type { SessionSearchResult } from "./types";
 
 vi.mock("./core", () => ({ callCore: vi.fn() }));

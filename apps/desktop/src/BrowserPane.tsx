@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { callCore } from "./core";
+import { subscribeCoreEvent } from "./state/coreEvents";
 import { useEventCallback } from "./useEventCallback";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
@@ -39,8 +40,8 @@ export default function BrowserPane({ node, projectId, projectRoot, onSave }: { 
     const savedUrl = stringValue(nodeDataRef.current, "url") ?? "";
     setCheckingRun(true);
     void Promise.all([
-      callCore<LifecycleManifest>("project_lifecycle_inspect", { projectId, projectPath: projectRoot }),
-      callCore<LifecycleRun | null>("project_lifecycle_current", { projectId, runId: savedRunId }),
+      callCore("project_lifecycle_inspect", { projectId, projectPath: projectRoot }),
+      callCore("project_lifecycle_current", { projectId, runId: savedRunId }),
     ]).then(([nextManifest, currentRun]) => {
       if (canceled) return;
       setManifest(nextManifest);
@@ -69,8 +70,8 @@ export default function BrowserPane({ node, projectId, projectRoot, onSave }: { 
     if (!runId || !runState || !["running", "starting", "ready", "stopping"].includes(runState)) return;
     let canceled = false;
     const refresh = () => {
-      void callCore<{ text: string }>("project_lifecycle_logs", { runId }).then((value) => { if (!canceled) setLogs(value.text); }).catch(() => undefined);
-      if (projectId) void callCore<LifecycleRun[]>("project_lifecycle_runs", { projectId, limit: 20 }).then((runs) => {
+      void callCore("project_lifecycle_logs", { runId }).then((value) => { if (!canceled) setLogs(value.text); }).catch(() => undefined);
+      if (projectId) void callCore("project_lifecycle_runs", { projectId, limit: 20 }).then((runs) => {
         if (canceled) return;
         const latest = runs.find((candidate) => candidate.id === runId);
         if (latest) {
@@ -84,8 +85,15 @@ export default function BrowserPane({ node, projectId, projectRoot, onSave }: { 
       }).catch(() => undefined);
     };
     refresh();
-    const timer = window.setInterval(refresh, 500);
-    return () => { canceled = true; window.clearInterval(timer); };
+    // The core announces output and state changes, so an idle preview costs nothing.
+    // Output arrives in bursts; one refresh per window covers all of it.
+    let timer: number | undefined;
+    const refreshSoon = () => {
+      timer ??= window.setTimeout(() => { timer = undefined; refresh(); }, 250);
+    };
+    const stopLogs = subscribeCoreEvent("lifecycle:log", ({ payload }) => { if (payload.runId === runId) refreshSoon(); });
+    const stopState = subscribeCoreEvent("lifecycle:state", ({ payload }) => { if (payload.id === runId) refresh(); });
+    return () => { canceled = true; window.clearTimeout(timer); stopLogs(); stopState(); };
   }, [projectId, runId, runState, saveNode]);
   const trustManifest = async () => {
     if (!manifest || !projectId || !projectRoot) return;
@@ -105,7 +113,7 @@ export default function BrowserPane({ node, projectId, projectRoot, onSave }: { 
     setError("");
     setLogs("");
     try {
-      const next = await callCore<LifecycleRun>("project_lifecycle_start", { projectId, projectPath: projectRoot, kind });
+      const next = await callCore("project_lifecycle_start", { projectId, projectPath: projectRoot, kind });
       setRun(next);
       const nextData: JsonObject = { ...nodeDataRef.current, lifecycleRunId: next.id };
       if (kind === "preview" && next.url) {

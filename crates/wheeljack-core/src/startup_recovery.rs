@@ -44,6 +44,8 @@ struct CrashRecoveryReport<'a> {
     recovered_sessions: usize,
     marker_was_invalid: bool,
     previous_run: Option<&'a StartupRunMarker>,
+    /// Newest entries of the failure log, which outlives the run that wrote them.
+    recent_errors: Vec<String>,
 }
 
 pub(crate) fn begin_startup_run(
@@ -153,6 +155,7 @@ fn write_crash_report(
         recovered_sessions,
         marker_was_invalid,
         previous_run: previous,
+        recent_errors: read_log_tail(app_data_dir, 50),
     };
     fs::write(&path, serde_json::to_vec_pretty(&report)?)?;
     prune_crash_reports(&directory)?;
@@ -185,12 +188,15 @@ mod tests {
             begin_startup_run(&directory, "1.0.0", "windows", 0, true).unwrap();
         assert!(!first.previous_unclean_shutdown);
 
+        EventLog::new(&directory).write("panic", "[worker] index out of bounds");
+
         let (recovered, guard) =
             begin_startup_run(&directory, "1.0.1", "windows", 3, true).unwrap();
         assert!(recovered.previous_unclean_shutdown);
         assert!(recovered.safe_mode);
         assert_eq!(recovered.consecutive_unclean_starts, 1);
-        assert!(recovered.crash_report_path.as_ref().unwrap().is_file());
+        let report = fs::read_to_string(recovered.crash_report_path.as_ref().unwrap()).unwrap();
+        assert!(report.contains("index out of bounds"));
         guard.finish().unwrap();
 
         let (clean, guard) = begin_startup_run(&directory, "1.0.1", "windows", 0, true).unwrap();

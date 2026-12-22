@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { vi } from "vitest";
-import { UtilityPanelSurface } from "./ParitySurfaces";
+import { UtilityPanelSurface } from "./ShellPanels";
 import type { PaneRuntime } from "./types";
 
 function inbox(): ComponentProps<typeof UtilityPanelSurface> {

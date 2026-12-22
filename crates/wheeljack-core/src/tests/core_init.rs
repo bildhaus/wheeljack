@@ -4,21 +4,25 @@ use crate::*;
 #[test]
 fn pty_write_payload_accepts_reference_and_native_shapes() {
     assert_eq!(
-        payload_bytes(&json!({ "data": [65, 13, 10] })).unwrap(),
+        pty_write_bytes(&parse(json!({ "sessionId": "s", "data": [65, 13, 10] }))).unwrap(),
         b"A\r\n"
     );
     assert_eq!(
-        payload_bytes(&json!({ "data": "echo native\r" })).unwrap(),
+        pty_write_bytes(&parse(json!({ "sessionId": "s", "data": "echo native\r" }))).unwrap(),
         b"echo native\r"
     );
     assert_eq!(
-        payload_bytes(&json!({ "dataBase64": "G1s/OTAwMWg=" })).unwrap(),
+        pty_write_bytes(&parse(
+            json!({ "sessionId": "s", "dataBase64": "G1s/OTAwMWg=" })
+        ))
+        .unwrap(),
         vec![27, 91, 63, 57, 48, 48, 49, 104]
     );
-    assert!(payload_bytes(&json!({ "data": [256] }))
-        .unwrap_err()
-        .to_string()
-        .contains("must contain bytes"));
+    assert!(
+        serde_json::from_value::<PtyWriteRequest>(json!({ "sessionId": "s", "data": [256] }))
+            .is_err()
+    );
+    assert!(pty_write_bytes(&parse(json!({ "sessionId": "s" }))).is_err());
 }
 
 #[test]

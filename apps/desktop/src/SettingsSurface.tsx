@@ -134,7 +134,7 @@ export function SettingsSurface({
   appDataDir?: string;
   adapterEnvironment?: AdapterEnvironment;
   adapterUpdateStatus: string;
-  diagnosticsReport: string;
+  diagnosticsReport: (recentErrors: string[]) => string;
   systemUsesLight: boolean;
   onBack: () => void;
   onPage: (page: SettingsPage) => void;
@@ -188,7 +188,7 @@ export function SettingsSurface({
   }, []);
   useEffect(() => {
     if (page !== "application") return;
-    void callCore<AttachmentStorageStatus>("attachment_storage_status", {})
+    void callCore("attachment_storage_status", {})
       .then(setAttachmentStorage)
       .catch((cause) => setStorageStatus(cause instanceof Error ? cause.message : String(cause)));
   }, [page]);
@@ -627,13 +627,14 @@ export function SettingsSurface({
                     {backupBusy ? <><DotMatrixLoader size={16} />Exporting…</> : "Export database only"}
                   </Button>
                   <Button variant="outline" onClick={() => {
-                    void navigator.clipboard.writeText(diagnosticsReport)
+                    void callCore("diagnostics_log_tail", {})
+                      .then((recentErrors) => navigator.clipboard.writeText(diagnosticsReport(recentErrors)))
                       .then(() => setStorageStatus("Diagnostics copied."))
                       .catch(() => setStorageStatus("Could not copy diagnostics."));
                   }}>Copy diagnostics</Button>
                   <Button variant="outline" disabled={systemCheckBusy} onClick={() => {
                     setSystemCheckBusy(true);
-                    void callCore<Record<string, unknown>>("system_diagnostics_run", {})
+                    void callCore("system_diagnostics_run", {})
                       .then((report) => {
                         setSystemCheck(JSON.stringify(report, null, 2));
                         setStorageStatus(report.ok === true ? "System check passed." : "System check found an issue.");
@@ -643,7 +644,7 @@ export function SettingsSurface({
                   }}>{systemCheckBusy ? <><DotMatrixLoader size={16} />Checking…</> : "Run system check"}</Button>
                   <Button variant="outline" disabled={attachmentCleanupBusy} onClick={() => {
                     setAttachmentCleanupBusy(true);
-                    void callCore<AttachmentStorageStatus>("attachment_gc", {})
+                    void callCore("attachment_gc", {})
                       .then((status) => {
                         setAttachmentStorage(status);
                         setStorageStatus(status.removedCount > 0

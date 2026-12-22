@@ -10,6 +10,7 @@ pub(crate) struct OpsStateRecord {
     pub(crate) canvas_id: String,
     pub(crate) project_id: String,
     pub(crate) revision: u64,
+    #[cfg_attr(test, ts(type = "unknown"))]
     pub(crate) state: Value,
     pub(crate) updated_at: String,
 }
@@ -20,6 +21,7 @@ pub(crate) struct OpsStateRecord {
 pub(crate) struct ProjectOpsStateRecord {
     pub(crate) project_id: String,
     pub(crate) revision: u64,
+    #[cfg_attr(test, ts(type = "unknown"))]
     pub(crate) state: Value,
     pub(crate) updated_at: String,
 }
@@ -480,6 +482,7 @@ pub(crate) fn preview_ops_scheduler(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn tick_ops_scheduler(db: &Connection) -> Result<Vec<OpsTaskLease>> {
     expire_ops_leases(db)?;
     let mut statement = db.prepare(
@@ -544,40 +547,13 @@ pub(crate) fn claim_ops_lease(
     Ok(Some(lease))
 }
 
-pub(crate) fn heartbeat_ops_lease(
-    db: &Connection,
-    lease_id: &str,
-    owner_id: &str,
-) -> Result<OpsTaskLease> {
-    let expires_at = timestamp_after(CLAIMED_LEASE_SECONDS);
-    let changed = db.execute(
-        "UPDATE ops_task_leases SET expires_at = ?1
-         WHERE id = ?2 AND owner_id = ?3 AND state = 'claimed'",
-        params![expires_at, lease_id, owner_id],
-    )?;
-    if changed != 1 {
-        bail!("active scheduler lease was not found");
-    }
-    load_ops_lease(db, lease_id)
-}
-
-pub(crate) fn finish_ops_lease(
-    db: &Connection,
-    lease_id: &str,
-    owner_id: &str,
-    state: &str,
-) -> Result<()> {
-    if !matches!(state, "completed" | "released" | "failed") {
-        bail!("unsupported scheduler lease completion state");
-    }
-    let changed = db.execute(
+/// Ends a lease whatever state it is in. Ending one that is already over does nothing.
+pub(crate) fn close_ops_lease(db: &Connection, lease_id: &str, state: &str) -> Result<()> {
+    db.execute(
         "UPDATE ops_task_leases SET state = ?1, finished_at = ?2
-         WHERE id = ?3 AND owner_id = ?4 AND state = 'claimed'",
-        params![state, now(), lease_id, owner_id],
+         WHERE id = ?3 AND state IN ('pending', 'claimed', 'expired')",
+        params![state, now(), lease_id],
     )?;
-    if changed != 1 {
-        bail!("active scheduler lease was not found");
-    }
     Ok(())
 }
 

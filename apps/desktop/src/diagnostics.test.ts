@@ -47,6 +47,7 @@ describe("diagnostics report", () => {
       },
       adapters: [adapter],
       runtimes: [runtime],
+      recentErrors: ["command:canvas_get command_failed: missing canvas"],
     });
 
     expect(JSON.parse(report)).toMatchObject({
@@ -54,6 +55,7 @@ describe("diagnostics report", () => {
       adapterEnvironment: { source: "login-shell", pathEntryCount: 12 },
       adapters: [{ id: "codex", probe: { authStatus: "signed-in" } }],
       sessions: { total: 1, byStatus: { running: 1 } },
+      recentErrors: ["command:canvas_get command_failed: missing canvas"],
     });
     expect(report).not.toContain("do-not-copy");
     expect(report).not.toContain("do-not-copy-from-message");

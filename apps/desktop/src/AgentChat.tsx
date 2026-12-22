@@ -59,7 +59,6 @@ import type {
   AgentProfile,
   PaneRuntime,
   PromptDelivery,
-  ProjectFileCatalog,
 } from "./types";
 
 function errorMessage(cause: unknown): string {
@@ -618,7 +617,7 @@ function AgentChatComponent({
     let cancelled = false;
     setProjectFilesLoading(true);
     setProjectFilesError("");
-    void callCore<ProjectFileCatalog>("project_files_list", { projectPath: projectRoot })
+    void callCore("project_files_list", { projectPath: projectRoot })
       .then((catalog) => {
         if (cancelled) return;
         setProjectFiles(catalog.files);

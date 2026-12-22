@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AgentChat } from "./AgentChat";
+import { ErrorBoundary, PaneErrorFallback } from "./ErrorBoundary";
 import { botSnapshotFromNode, effectivePaneAgentProfile } from "./bots";
 import { agentCompositionFromNode, type AgentCompositionState } from "./agentComposition";
 import { PaneAgentMenuItems, type TerminalAgentContext } from "./PaneAgentMenuItems";
@@ -120,50 +121,55 @@ export function SplitView(props: SplitViewProps) {
     const runtime = props.runtimes[node.paneId];
     if (!pane) return null;
     return (
-      <Pane
+      <ErrorBoundary
         key={pane.id}
-        node={pane}
-        runtime={runtime}
-        agentContext={props.agentContexts[pane.id]}
-        agentProfile={effectivePaneAgentProfile(props.agentProfiles.find((profile) => profile.adapterId === runtime?.adapterId), pane.data)}
-        projectRoot={props.projectRoot}
-        projectId={props.projectId}
-        agentAccess={props.agentAccess}
-        focused={props.focusedPaneId === pane.id}
-        zoomed={props.zoomedPaneId === pane.id}
-        chatView={props.chatViews.has(pane.id)}
-        showPaneActions={props.showPaneActions}
-        shortcuts={props.shortcuts}
-        onFocus={() => props.onFocus(pane.id)}
-        onOpenOpsCard={props.onOpenOpsCard}
-        onClose={() => props.onClose(pane.id)}
-        onSplit={(axis) => props.onSplit?.(pane.id, axis)}
-        onZoom={() => props.onZoom?.(pane.id)}
-        onMove={(target, axis, before) => props.onMove?.(pane.id, target, axis, before)}
-        onSaveData={(data) => props.onSaveData?.(pane, data)}
-        onAgentComposition={(composition) => props.onAgentComposition?.(pane, composition)}
-        onToggleView={() => runtime && props.onToggleView(runtime)}
-        onWrite={(data) => runtime && props.onWrite(runtime, data)}
-        onResize={(rows, cols) => runtime && props.onResize(runtime, rows, cols)}
-        onViewport={(offset) => runtime && props.onViewport(runtime, offset)}
-        onPaint={(milliseconds) => runtime && props.onPaint(runtime, milliseconds)}
-        onResizePaint={props.onResizePaint}
-        onPrompt={(prompt, images) => runtime ? props.onPrompt(runtime, prompt, images) : Promise.resolve(false)}
-        onPromptEdit={(delivery, prompt, images) => runtime ? props.onPromptEdit(runtime, delivery, prompt, images) : Promise.resolve(false)}
-        onPromptRetry={(delivery) => runtime ? props.onPromptRetry(runtime, delivery) : Promise.resolve(false)}
-        onPromptCancel={(delivery) => runtime ? props.onPromptCancel(runtime, delivery) : Promise.resolve(false)}
-        onRespond={(approved, response) => runtime ? props.onRespond(runtime, approved, response) : Promise.resolve(false)}
-        onCancel={() => runtime ? props.onCancel(runtime) : Promise.resolve(false)}
-        onAgentAccess={props.onAgentAccess}
-        onAgentProfile={(_adapterId, patch) => props.onAgentProfile(pane.id, patch)}
-        onRepair={() => runtime && props.onRepair?.(runtime)}
-        onResume={() => runtime && props.onResume?.(runtime)}
-        onPrepareHandoff={() => runtime && props.onPrepareHandoff?.(runtime)}
-        onSaveBot={(snapshot) => props.onSaveBot?.(snapshot)}
-        onReviewTranscript={() => runtime && props.onReviewTranscript?.(runtime)}
-        onQueryStatus={() => runtime && props.onQueryStatus?.(runtime)}
-        onLoadOlderHistory={() => runtime ? props.onLoadOlderHistory?.(runtime) ?? Promise.resolve() : Promise.resolve()}
-      />
+        source={`pane:${pane.kind}`}
+        fallback={(error, retry) => <PaneErrorFallback title={pane.title} running={Boolean(runtime)} error={error} onRetry={retry} onClose={() => props.onClose(pane.id)} />}
+      >
+        <Pane
+          node={pane}
+          runtime={runtime}
+          agentContext={props.agentContexts[pane.id]}
+          agentProfile={effectivePaneAgentProfile(props.agentProfiles.find((profile) => profile.adapterId === runtime?.adapterId), pane.data)}
+          projectRoot={props.projectRoot}
+          projectId={props.projectId}
+          agentAccess={props.agentAccess}
+          focused={props.focusedPaneId === pane.id}
+          zoomed={props.zoomedPaneId === pane.id}
+          chatView={props.chatViews.has(pane.id)}
+          showPaneActions={props.showPaneActions}
+          shortcuts={props.shortcuts}
+          onFocus={() => props.onFocus(pane.id)}
+          onOpenOpsCard={props.onOpenOpsCard}
+          onClose={() => props.onClose(pane.id)}
+          onSplit={(axis) => props.onSplit?.(pane.id, axis)}
+          onZoom={() => props.onZoom?.(pane.id)}
+          onMove={(target, axis, before) => props.onMove?.(pane.id, target, axis, before)}
+          onSaveData={(data) => props.onSaveData?.(pane, data)}
+          onAgentComposition={(composition) => props.onAgentComposition?.(pane, composition)}
+          onToggleView={() => runtime && props.onToggleView(runtime)}
+          onWrite={(data) => runtime && props.onWrite(runtime, data)}
+          onResize={(rows, cols) => runtime && props.onResize(runtime, rows, cols)}
+          onViewport={(offset) => runtime && props.onViewport(runtime, offset)}
+          onPaint={(milliseconds) => runtime && props.onPaint(runtime, milliseconds)}
+          onResizePaint={props.onResizePaint}
+          onPrompt={(prompt, images) => runtime ? props.onPrompt(runtime, prompt, images) : Promise.resolve(false)}
+          onPromptEdit={(delivery, prompt, images) => runtime ? props.onPromptEdit(runtime, delivery, prompt, images) : Promise.resolve(false)}
+          onPromptRetry={(delivery) => runtime ? props.onPromptRetry(runtime, delivery) : Promise.resolve(false)}
+          onPromptCancel={(delivery) => runtime ? props.onPromptCancel(runtime, delivery) : Promise.resolve(false)}
+          onRespond={(approved, response) => runtime ? props.onRespond(runtime, approved, response) : Promise.resolve(false)}
+          onCancel={() => runtime ? props.onCancel(runtime) : Promise.resolve(false)}
+          onAgentAccess={props.onAgentAccess}
+          onAgentProfile={(_adapterId, patch) => props.onAgentProfile(pane.id, patch)}
+          onRepair={() => runtime && props.onRepair?.(runtime)}
+          onResume={() => runtime && props.onResume?.(runtime)}
+          onPrepareHandoff={() => runtime && props.onPrepareHandoff?.(runtime)}
+          onSaveBot={(snapshot) => props.onSaveBot?.(snapshot)}
+          onReviewTranscript={() => runtime && props.onReviewTranscript?.(runtime)}
+          onQueryStatus={() => runtime && props.onQueryStatus?.(runtime)}
+          onLoadOlderHistory={() => runtime ? props.onLoadOlderHistory?.(runtime) ?? Promise.resolve() : Promise.resolve()}
+        />
+      </ErrorBoundary>
     );
   }
   const direction = node.axis === "columns" ? "row" : "column";

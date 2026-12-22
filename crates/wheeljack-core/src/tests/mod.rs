@@ -12,9 +12,13 @@ mod coordination;
 mod core_init;
 mod db;
 mod delivery_recovery;
+mod event_log;
 mod git_paths;
 mod intent;
 mod live_queue_resume;
+#[cfg(unix)]
+mod ops_orchestrator;
+mod ops_plan;
 mod ops_runtime;
 mod project_documents;
 mod project_lifecycle;

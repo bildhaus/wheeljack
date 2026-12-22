@@ -6,13 +6,15 @@
 // checks while the behaviour is unchanged.
 //
 // Rule: do not add an assertion here unless the invariant is genuinely unobservable
-// at runtime. Everything else belongs in a render or interaction test in App.test.ts
-// or a surface-level suite. As surfaces are extracted from App.tsx, the checks that
-// cover them should move with them and become behavioural.
+// at runtime. Everything else belongs in App.flows.test.tsx, which runs the whole app
+// against an in-memory core, or in a surface-level suite. What remains here is mostly
+// markup and styling; replace a check with a behavioural one when it gets in the way.
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import appAsset from "./App.tsx?raw";
+import agentCreatorSource from "./AgentCreatorForm.tsx?raw";
 import parityAsset from "./ParitySurfaces.tsx?raw";
+import shellPanelsAsset from "./ShellPanels.tsx?raw";
 import opsSurfaceSource from "./OpsSurface.tsx?raw";
 import settingsSurfaceSource from "./SettingsSurface.tsx?raw";
 import workspaceRuntimeSource from "./WorkspaceRuntimeSurface.tsx?raw";
@@ -22,38 +24,36 @@ import terminalSurfaceSource from "./TerminalSurface.tsx?raw";
 import messageScrollerSource from "./components/ui/message-scroller.tsx?raw";
 import tabsSource from "./components/ui/tabs.tsx?raw";
 import tauriSource from "../src-tauri/src/lib.rs?raw";
+import { shouldReloadStickerLens } from "./StickerLensBackground";
+import { parseProjectDocumentProposal } from "./agentProposals";
 import {
-  adapterRepairCommand,
   agentExitStatus,
   agentFailureNeedsRepair,
   agentParseStatus,
-  canonicalTaskLaneCwd,
-  agentAutonomyPolicyFromSettings,
-  defaultAgentAutonomyPolicy,
-  defaultOpsState,
-  hasMeaningfulPlanState,
-  hasProjectPlanDocuments,
   isLiveSessionStatus,
   isTerminalSessionStatus,
-  mergeProjectDocuments,
-  nextCanvasName,
-  normalizeUiScale,
-  parseOpsState,
-  parseOpsRunProgress,
-  parseOpsSteeringDirective,
-  paneDropPosition,
-  parseProjectDocumentProposal,
-  preferencesFromSettings,
-  renderKanban,
-  recoverOpsVerificationRuns,
-  resolveAgentCwd,
-  shouldAutoCloseTaskAgent,
-  supportsAttachedTerminal,
   supportsAgentImageInput,
   supportsAgentTurnCancel,
-  shouldReloadStickerLens,
+} from "./agentRuntime";
+import { agentAutonomyPolicyFromSettings, defaultAgentAutonomyPolicy } from "./agentSettings";
+import {
+  canonicalTaskLaneCwd,
+  hasMeaningfulPlanState,
+  hasProjectPlanDocuments,
+  mergeProjectDocuments,
+  parseOpsRunProgress,
+  parseOpsState,
+  parseOpsSteeringDirective,
+  recoverOpsVerificationRuns,
+  renderKanban,
+  resolveAgentCwd,
   workspacePathsEqual,
-} from "./App";
+} from "./opsOrchestration";
+import { paneDropPosition } from "./paneDrop";
+import { adapterRepairCommand } from "./shell/adapters";
+import { nextCanvasName, supportsAttachedTerminal } from "./shell/panes";
+import { defaultOpsState } from "./state/opsStore";
+import { normalizeUiScale, preferencesFromSettings } from "./uiPreferences";
 import { messagesForAgentStatus } from "./AgentChat";
 
 // Vitest stubs CSS raw imports, so this suite needs a filesystem fallback. Resolve
@@ -61,7 +61,7 @@ import { messagesForAgentStatus } from "./AgentChat";
 const appSource = appAsset;
 // Legacy source contracts still span these surfaces; behavior regressions live in
 // their component suites. Keep their logical ordering after the lazy extraction.
-const paritySource = parityAsset.replace("export function UtilityPanelSurface", `${opsSurfaceSource}\n${settingsSurfaceSource}\nexport function UtilityPanelSurface`);
+const paritySource = parityAsset + shellPanelsAsset.replace("export function UtilityPanelSurface", `${opsSurfaceSource}\n${settingsSurfaceSource}\nexport function UtilityPanelSurface`);
 const stylesSource: string = stylesAsset || readFileSync(path.resolve(process.cwd(), "src/styles.css"), "utf8");
 
 test("reloads the sticker lens only when entering a project surface after Home", () => {
@@ -74,72 +74,6 @@ test("reloads the sticker lens only when entering a project surface after Home",
   expect(paritySource).not.toContain("<StickerLensBackground");
 });
 
-test("makes startup usable before probing adapters and verifies explicit batch profile args", () => {
-  const startupReady = "setStartupReady(true)";
-  const startupProject = "activateProject(startupProject)";
-  const startupProbe = "probeAdapters(detectedAdapters, savedProfiles, startupProject?.agentAccess)";
-  expect(appSource.indexOf("setProjects(existingProjects)"))
-    .toBeLessThan(appSource.indexOf(startupReady));
-  expect(appSource.indexOf(startupReady)).toBeLessThan(appSource.indexOf(startupProject));
-  expect(appSource.indexOf(startupProject)).toBeLessThan(appSource.indexOf(startupProbe));
-  expect(appSource).toContain(startupProbe);
-  expect(appSource).toContain("data-core-connected={startupReady}");
-  expect(appSource).toContain('adapter.supportsStructured ? { ...adapter, status: "" } : adapter');
-  expect(appSource).toContain("Boolean(status.startupRecovery?.safeMode)");
-  const startupSource = appSource.slice(
-    appSource.indexOf("const savedAdapterId"),
-    appSource.indexOf(startupReady),
-  );
-  expect(startupSource).toContain("preferredCodingAdapterId(");
-  const rescanSource = appSource.slice(
-    appSource.indexOf("const scanAdapters"),
-    appSource.indexOf("const verifyAdapter"),
-  );
-  expect(rescanSource).toContain("preferredCodingAdapterId(");
-  expect(appSource.match(/callCore<AdapterProbe>\("adapter_verify"/g)).toHaveLength(2);
-  const verifySource = appSource.slice(
-    appSource.indexOf("const runAdapterVerification"),
-    appSource.indexOf("const repairAdapter"),
-  );
-  expect(verifySource).toContain("...agentLaunchConfig(profile, project?.agentAccess)");
-  expect(verifySource).toContain("targets.slice(index, index + 2)");
-  expect(verifySource).toContain("const verifyAllAdapters");
-  expect(verifySource).toContain("const updateAllAdapters");
-  expect(verifySource).toContain('import("./adapterUpdates")');
-  expect(appSource).not.toContain("Verifying automatically");
-  const probeSource = appSource.slice(
-    appSource.indexOf("async function probeAdapters"),
-    appSource.indexOf("function percentile"),
-  );
-  expect(probeSource).toContain("...agentLaunchConfig(profile, agentAccess)");
-  expect(appSource).toContain("agentReadinessArgs(profile, project.agentAccess, intent)");
-  expect(appSource).toContain("agentReadinessArgs(profile, project?.agentAccess)");
-  expect(appSource.match(/agentLaunchConfig\(profile, project\.agentAccess, intent\)/g)).toHaveLength(2);
-});
-
-test("waits for a structured payload instead of treating shell preamble as agent output", () => {
-  expect(appSource).toContain('if (!lines.some((line) => line.trimStart().startsWith("{"))) continue');
-});
-
-test("serializes Ops persistence and projection work", () => {
-  const persistenceSource = appSource.slice(
-    appSource.indexOf("const persistOps ="),
-    appSource.indexOf("const changeOps"),
-  );
-  expect(persistenceSource).toContain("opsProjectionQueueRef.current");
-  expect(persistenceSource.indexOf("opsPersistQueueRef.current = pending"))
-    .toBeLessThan(persistenceSource.indexOf("opsProjectionQueueRef.current"));
-});
-
-test("flushes pending Ops state before approving a project-document write", () => {
-  const commitSource = appSource.slice(
-    appSource.indexOf("const commitPendingDocumentWrite"),
-    appSource.indexOf("const createProjectDocument"),
-  );
-  expect(commitSource.indexOf("await persistOps(opsStateRef.current"))
-    .toBeLessThan(commitSource.indexOf('"project_documents_commit_write"'));
-});
-
 test("supports missing-project recovery and avoids activating absent folders", () => {
   expect(appSource).toContain('callCore("project_relink"');
   expect(appSource).toContain("projectId: missingProject.id");
@@ -149,9 +83,9 @@ test("supports missing-project recovery and avoids activating absent folders", (
 });
 
 test("gates the accessible three-step guide until desktop startup has hydrated", () => {
-  const onboardingSource = paritySource.slice(
-    paritySource.indexOf("export function OnboardingSurface"),
-    paritySource.indexOf("function Metric"),
+  const onboardingSource = shellPanelsAsset.slice(
+    shellPanelsAsset.indexOf("export function OnboardingSurface"),
+    shellPanelsAsset.indexOf("function InboxDecision"),
   );
   const titleBarSource = paritySource.slice(
     paritySource.indexOf("export function TitleBar"),
@@ -178,96 +112,6 @@ test("gates the accessible three-step guide until desktop startup has hydrated",
   expect(onboardingSource).toContain("Use wheeljack as a terminal");
   expect(onboardingSource).toContain("Skip guide");
   expect(paritySource).toContain("Review this repository and tell me what it does, how to run it, and one useful next task. Don’t change files.");
-});
-
-test("reveals onboarding agents and shells in Work immediately", () => {
-  const onboardingActions = appSource.slice(
-    appSource.indexOf("const startOnboardingAgent"),
-    appSource.indexOf("const terminalAgents"),
-  );
-  const agentAction = onboardingActions.slice(0, onboardingActions.indexOf("const startOnboardingShell"));
-  const shellAction = onboardingActions.slice(onboardingActions.indexOf("const startOnboardingShell"));
-
-  expect(agentAction.indexOf('setSurface("terminal")'))
-    .toBeLessThan(agentAction.indexOf("await spawnAgent(prompt)"));
-  expect(agentAction).toContain('if (!started) setSurface("home")');
-  expect(paritySource).toContain("Agent started in Work.");
-  expect(shellAction.indexOf('setSurface("terminal")'))
-    .toBeLessThan(shellAction.indexOf("await spawnShell()"));
-  expect(shellAction.indexOf("if (!started) return false"))
-    .toBeLessThan(shellAction.indexOf("await saveDesktopOnboardingVersion"));
-  expect(appSource).toContain("const spawnShell = async (");
-  expect(appSource).toContain("origin?: AgentSpawnOrigin, placement: PanePlacement = \"auto\"");
-});
-
-test("uses project-wide callsigns for every agent launch", () => {
-  const spawnSource = appSource.slice(
-    appSource.indexOf("const spawnAgent = async"),
-    appSource.indexOf("const closePane = async"),
-  );
-
-  expect(spawnSource).toContain("reserveAgentCallsign(callsignCanvases, pendingAgentCallsignsRef.current)");
-  expect(spawnSource).not.toContain("adapter?.displayName ?? launchAdapterId} ${nodes.filter");
-});
-
-test("keeps agent launches on the current surface while pane creation settles", () => {
-  const navigationSource = appSource.slice(
-    appSource.indexOf("const navigateProject = async"),
-    appSource.indexOf("const resumeSafeStartup"),
-  );
-  expect(navigationSource.indexOf("setSurface(nextSurface)"))
-    .toBeLessThan(navigationSource.indexOf("await activateProject"));
-  expect(navigationSource).toContain("setSurface(previousSurface)");
-
-  const planLaunchSource = appSource.slice(
-    appSource.indexOf("const startAgentForOpsTask = async"),
-    appSource.indexOf("const updateOpsDependencies"),
-  );
-  expect(planLaunchSource).toContain("return spawnAgent(prompt, card, prompt, role, schedulerLeaseId, launchAdapterId)");
-  expect(planLaunchSource).not.toContain("setSurface(");
-  expect(planLaunchSource).not.toContain("setAgentCreatorOpen(");
-
-  const spawnSource = appSource.slice(
-    appSource.indexOf("const spawnAgent = async"),
-    appSource.indexOf("const closePane = async"),
-  );
-  expect(spawnSource.indexOf("setNodes((current) => [...current, optimisticNode])"))
-    .toBeLessThan(spawnSource.indexOf("await ensureOpsTaskLane(opsTask)"));
-  expect(spawnSource.indexOf("applyLayout(optimisticLayout.root"))
-    .toBeLessThan(spawnSource.indexOf('"agent_structured_spawn"'));
-  expect(spawnSource).toContain("rollbackOptimisticPane(nodeId");
-
-  const shellSource = appSource.slice(
-    appSource.indexOf("const spawnShell = async"),
-    appSource.indexOf("const spawnDataPane = async"),
-  );
-  expect(shellSource.indexOf("setNodes((current) => [...current, optimisticNode])"))
-    .toBeLessThan(shellSource.indexOf("await createShell"));
-  expect(shellSource).toContain("rollbackOptimisticPane(nodeId");
-  expect(appSource).toContain("const rollbackOptimisticPane = (");
-  expect(appSource).toContain("removePane(layoutRef.current, nodeId)");
-});
-
-test("optimistically updates lightweight toggles and inbox actions", () => {
-  const activitySource = appSource.slice(
-    appSource.indexOf("const acknowledgeActivity = async"),
-    appSource.indexOf("const clearSessionTranscripts = async"),
-  );
-  expect(activitySource.indexOf("setActivity"))
-    .toBeLessThan(activitySource.indexOf('callCore("activity_mark_read"'));
-  expect(activitySource.indexOf("setActivity([])"))
-    .toBeLessThan(activitySource.indexOf('callCore("activity_clear"'));
-  expect(activitySource).toContain("setActivity(previous)");
-
-  const schedulerSource = appSource.slice(
-    appSource.indexOf("const updateAutonomousPickup"),
-    appSource.indexOf("const claimScheduledTask"),
-  );
-  expect(schedulerSource.indexOf("setAutonomousPickup(enabled)"))
-    .toBeLessThan(schedulerSource.indexOf("saveSchedulerConfig"));
-  expect(schedulerSource).toContain("setAutonomousPickup(previous)");
-  expect(schedulerSource.indexOf("setAutonomousConcurrency(concurrencyLimit)"))
-    .toBeLessThan(schedulerSource.lastIndexOf("saveSchedulerConfig"));
 });
 
 test("defaults autonomous collaboration mutations to ask with bounded policy settings", () => {
@@ -325,16 +169,6 @@ test("normalizes explicit run progress and restart-safe steering without seriali
   expect(state.cards[0].runProgress?.runId).toBe("run-1");
   expect(state.cards[0].steeringDirective?.status).toBe("queued");
   expect(renderKanban(state)).not.toMatch(/runProgress|steeringDirective|run-1|Verify next/);
-  expect(appSource).toContain('["queued", "delivering", "failed"].includes(card.steeringDirective.status)');
-});
-
-test("auto-closes task agents when their turn completes or their task reaches Done", () => {
-  expect(shouldAutoCloseTaskAgent(true, "completed", "review")).toBe(true);
-  expect(shouldAutoCloseTaskAgent(true, "failed", "done")).toBe(true);
-  expect(shouldAutoCloseTaskAgent(true, "running", "done")).toBe(true);
-  expect(shouldAutoCloseTaskAgent(true, "failed", "review")).toBe(false);
-  expect(shouldAutoCloseTaskAgent(false, "completed", "done")).toBe(false);
-  expect(appSource).toContain('closePane(node.id, { completedTaskCleanup: completedColumnRole === "done" })');
 });
 
 test("keeps intentional agent teardown distinct from process failure", () => {
@@ -345,7 +179,6 @@ test("keeps intentional agent teardown distinct from process failure", () => {
   expect(agentExitStatus("running", 0, false)).toBe("completed");
   expect(agentFailureNeedsRepair("Exit code 1")).toBe(false);
   expect(agentFailureNeedsRepair("Authentication required; sign in again.")).toBe(true);
-  expect(appSource).toContain('terminationReason: taskIsComplete || runtime.status === "completed" ? "completed" : "canceled"');
 });
 
 test("presents app errors as a top-center motion-aware notification stack", () => {
@@ -366,50 +199,20 @@ test("quick starts the last-used agent with smart placement and keeps manual dir
   expect(appSource).toContain("localStorage.getItem(AGENT_ADAPTER_STORAGE_KEY)");
   expect(appSource).not.toContain("AGENT_SPLIT_AXIS_STORAGE_KEY");
   expect(appSource).toContain("const [agentPlacement, setAgentPlacement] = useState<PanePlacement>(\"auto\")");
-  expect(appSource).toContain("const optimisticLayout = insertPane(");
-  expect(appSource).toContain("if (zoomedPaneId) setZoomedPaneId(nodeId)");
-  expect(appSource).not.toContain("if (!initialPrompt.trim()) window.setTimeout");
   expect(workspaceRuntimeSource).toContain('autoFocusComposer={focused && runtime.status === "ready"}');
   expect(launcherSource).toContain('onClick={() => void spawnAgent("")}');
   expect(launcherSource).toContain('aria-label="Configure new agent"');
-  expect(launcherSource).toContain("onOpenAutoFocus=");
   expect(launcherSource).toContain("onCloseAutoFocus=");
   expect(launcherSource).toContain("focusCreatedAgentRef.current = focusComposer");
-  expect(launcherSource).toContain("event.currentTarget.form?.requestSubmit()");
-  expect(launcherSource).toContain('"Start agent" : "Open agent"');
-  expect(launcherSource).toContain('aria-label="Arrange agent automatically"');
-  expect(launcherSource).toContain('aria-label="Split agent right"');
-  expect(launcherSource).toContain('aria-label="Split agent down"');
+  expect(agentCreatorSource).toContain('"Start agent" : "Open agent"');
+  expect(agentCreatorSource).toContain('aria-label="Arrange agent automatically"');
+  expect(agentCreatorSource).toContain('aria-label="Split agent right"');
+  expect(agentCreatorSource).toContain('aria-label="Split agent down"');
   expect(launcherSource).not.toContain("Ad hoc agent");
   expect(stylesSource).toContain('.wj-agent-creator-field [data-slot="select-trigger"] { width: 100%; min-width: 0; }');
   expect(stylesSource).toContain(".wj-agent-creator-behavior { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr) auto;");
   expect(stylesSource).toContain(".wj-agent-launch-primary { border-radius: 6px 0 0 6px");
   expect(stylesSource).toContain(".wj-provider-mark { display: inline-block; width: 16px; height: 16px; flex: 0 0 auto; color: inherit;");
-});
-
-test("persists manual takeover and restores smart responsive layout explicitly", () => {
-  expect(appSource).toContain("layout: { version: 1, mode, root }");
-  expect(appSource).toContain('savedLayout ? savedLayout.mode === "auto" ? "auto" : "manual" : "auto"');
-  expect(appSource).toContain('applyLayout(next, source, "manual")');
-  expect(appSource).toContain('applyLayout(next, focusedPaneIdRef.current, "manual")');
-  expect(appSource).toContain('applyLayout(buildSmartLayout(leaves(layoutRef.current), viewport), focusedPaneIdRef.current, "auto")');
-  expect(appSource).toContain("new ResizeObserver");
-  expect(appSource).toContain("smartLayoutColumns(paneIds.length, nextViewport)");
-  expect(appSource).toContain("Smart arrange<");
-});
-
-test("kills a session before mutating or deleting its pane", () => {
-  const closeSource = appSource.slice(
-    appSource.indexOf("const closePane"),
-    appSource.indexOf("const terminalWrite"),
-  );
-  const kill = closeSource.indexOf('await callCore("session_kill"');
-
-  expect(kill).toBeGreaterThan(-1);
-  expect(closeSource).not.toContain('callCore("session_kill", { sessionId: runtime.sessionId }).catch');
-  expect(closeSource).toContain('terminationReason: taskIsComplete || runtime.status === "completed" ? "completed" : "canceled"');
-  expect(kill).toBeLessThan(closeSource.indexOf("changeOps"));
-  expect(kill).toBeLessThan(closeSource.indexOf('await callCore("canvas_delete_node"'));
 });
 
 test("keeps the animated expandable Plan stepper in the title bar while merging Work tabs", () => {
@@ -589,7 +392,6 @@ test("uses one responsive tabbed utility panel and a separate review drawer", ()
   expect(panelSource).toContain("const inboxCount = attention.length");
   expect(panelSource).toContain(">Mark all read</");
   expect(panelSource).toContain("onAcknowledgeAll");
-  expect(appSource).toContain('callCore("activity_mark_read", { all: true })');
   expect(panelSource).toContain(">Clear activity</");
   expect(panelSource).toContain(">Clear transcripts</");
   expect(panelSource).toContain("onClearActivity");
@@ -601,43 +403,7 @@ test("uses one responsive tabbed utility panel and a separate review drawer", ()
   expect(paritySource).toContain("export function ReviewDrawerSurface");
 });
 
-test("orders isolated task setup before spawn and keeps review evidence separate", () => {
-  const spawnSource = appSource.slice(
-    appSource.indexOf("const spawnAgent"),
-    appSource.indexOf("const closePane"),
-  );
-  expect(spawnSource.indexOf("await ensureOpsTaskLane(opsTask)"))
-    .toBeLessThan(spawnSource.indexOf('"agent_structured_spawn"'));
-  expect(spawnSource).toContain("cwd: workspace.cwd");
-
-  const laneSource = appSource.slice(
-    appSource.indexOf("async function ensureOpsTaskLane"),
-    appSource.indexOf("const refreshCoordination"),
-  );
-  expect(laneSource.indexOf('"git_worktree_create"'))
-    .toBeLessThan(laneSource.indexOf("await persistOpsImmediately"));
-  expect(laneSource).toContain("cwdStatus.branch !== task.taskLane.branch");
-
-  const resumeSource = appSource.slice(
-    appSource.indexOf("const resumeAgent"),
-    appSource.indexOf("const savePaneData"),
-  );
-  expect(resumeSource).toContain("(await ensureOpsTaskLane(task)).cwd");
-  expect(resumeSource).toContain("resolveAgentCwd(project.path");
-  expect(resumeSource).not.toContain("cwd: project.path");
-
-  const reviewSource = appSource.slice(
-    appSource.indexOf("const inspectOpsTask"),
-    appSource.indexOf("const reviewOpsTask"),
-  );
-  expect(appSource.slice(
-    appSource.indexOf("const fetchOpsTaskReview"),
-    appSource.indexOf("const inspectOpsTask"),
-  )).toContain('"git_worktree_review"');
-  expect(reviewSource).toContain("fetchOpsTaskReview(currentCard)");
-  expect(reviewSource).toContain("setReviewEvidence(");
-  expect(reviewSource).not.toContain("setGit(");
-  expect(reviewSource).not.toContain("setGitDiff(");
+test("offers fresh task agents and shows who reviewed the work", () => {
   expect(paritySource).toContain("Start fresh task agent");
   expect(paritySource).not.toContain("Send fresh reviewer");
   expect(paritySource).toContain("resolveAgentLabel(nodes[id]?.title, state.agentLabels?.[id])");
@@ -647,21 +413,6 @@ test("orders isolated task setup before spawn and keeps review evidence separate
   expect(paritySource).toContain("Shared checkout");
   expect(paritySource).toContain("Remove worktree");
   expect(paritySource).toContain("!isTerminalSessionStatus(taskRuntime.status)");
-  expect(spawnSource).toContain("opsTaskAgentPrompt");
-  expect(spawnSource).toContain("autoCloseTaskAgent: Boolean(opsTask)");
-});
-
-test("reconciles project task workspaces without dispatching a cleanup agent", () => {
-  const sweepSource = appSource.slice(
-    appSource.indexOf("taskWorkspaceSweepPendingRef.current.add"),
-    appSource.indexOf("useEffect(() => {", appSource.indexOf("taskWorkspaceSweepPendingRef.current.add")),
-  );
-  expect(sweepSource).toContain('"git_task_workspaces_cleanup"');
-  expect(sweepSource).toContain("...(opsState.archivedCards ?? [])");
-  expect(sweepSource).toContain("!card.taskLane.cleanup");
-  expect(sweepSource).toContain("finalizeTaskLaneCleanup(card, false, projectId, true)");
-  expect(sweepSource).not.toContain("startAgentForOpsTask");
-  expect(sweepSource).not.toContain("spawnAgent");
 });
 
 test("makes Floor the evidence-only Plan default and combines PRD/TDD under Spec", () => {
@@ -733,23 +484,6 @@ test("makes Floor the evidence-only Plan default and combines PRD/TDD under Spec
   expect(stylesSource).toContain(".wj-floor-resizer { display: none; }");
   expect(stylesSource).not.toContain("wj-floor-main-resizer");
   expect(stylesSource).not.toContain("--wj-floor-needs-height");
-});
-
-test("keeps document policy notices inline and separates durable saves from projections", () => {
-  const refreshDocumentsSource = appSource.slice(
-    appSource.indexOf("const refreshProjectDocuments"),
-    appSource.indexOf("const refreshProjectData"),
-  );
-  const persistenceSource = appSource.slice(
-    appSource.indexOf("const syncOpsProjections"),
-    appSource.indexOf("const queueOpsSave"),
-  );
-
-  expect(refreshDocumentsSource).not.toContain("setError(warnings.join");
-  expect(persistenceSource).toContain("const queueOpsProjection");
-  expect(persistenceSource).toContain("Could not save task state:");
-  expect(persistenceSource).toContain("() => undefined");
-  expect(persistenceSource).toContain("pending.then(() => projected)");
 });
 
 test("uses the card workspace bar as the full-width drag target", () => {
@@ -981,39 +715,14 @@ test("separates activity and searchable session recall", () => {
   expect(panelSource).toContain("submittedSessionQuery");
   expect(panelSource).toContain('aria-label="Search session transcripts"');
   expect(panelSource).toContain("data-session-id={sessionId}");
-  expect(appSource).toContain('callCore("session_search"');
-  expect(appSource).toContain('callCore("session_transcript_page"');
-  expect(appSource).toContain('callCore("session_clear_transcripts"');
-  expect(appSource).toContain('if ("id" in item && isLiveSessionStatus(item.status))');
   expect(paritySource).toContain("export function TranscriptDrawerSurface");
 });
 
 test("exposes canvas CRUD and restores the last canvas per project", () => {
   expect(nextCanvasName([{ name: "Canvas 1" }, { name: "Canvas 3" }])).toBe("Canvas 2");
-  expect(appSource).toContain('<TabsList aria-label="Canvases">');
-  expect(appSource).toContain('aria-label={`Open canvas ${item.name}`}');
-  expect(appSource).toContain('aria-label="New canvas"');
-  expect(appSource).toContain('aria-label={`Canvas actions for ${item.name}`}');
-  expect(appSource).toContain('className={`wj-canvas-tab${item.id === canvas?.id ? " active" : ""}`}');
-  expect(appSource).toContain("if (item.id !== canvasRef.current?.id) await activateCanvas(item)");
-  expect(appSource).toContain("open={canvasMenuId === item.id}");
-  expect(appSource).toContain('callCore("canvas_get"');
-  expect(appSource).toContain('callCore("canvas_create_project"');
-  expect(appSource).toContain('callCore("canvas_rename"');
-  expect(appSource).toContain('callCore("canvas_delete"');
-  expect(appSource).toContain("canvases.length <= 1");
-  expect(appSource).toContain("Close every runtime pane");
-  expect(appSource).toContain("preferencesRef.current.lastCanvasByProject[nextProject.id]");
-  expect(appSource).toContain('callCore("canvas_list_project", { projectId: nextProject.id })');
 });
 
 test("offers every persisted pane type from New pane", () => {
-  expect(appSource).toContain('aria-label="New pane"');
-  expect(appSource).toContain("Shell split right");
-  expect(appSource).toContain("Shell split down");
-  expect(appSource).toContain('spawnDataPane("markdown_note")');
-  expect(appSource).toContain('spawnDataPane("task_checklist")');
-  expect(appSource).toContain('spawnDataPane("browser_preview")');
   expect(workspaceRuntimeSource).toContain('aria-label="New checklist item"');
   expect(workspaceRuntimeSource).toContain("key={pane.id}");
   expect(workspaceRuntimeSource).toContain("Mark ${item.label");
@@ -1031,12 +740,6 @@ test("classifies live sessions and exposes project document save state", () => {
   expect(paritySource).toContain("resolveAgentLabel(session.nodeTitle)");
   expect(paritySource).toContain("data-save-state={saveStatus}");
   expect(paritySource).toContain('role="status" aria-live="polite"');
-  expect(appSource).toContain('setDocumentSaveStatus("saving")');
-  expect(appSource).toContain('setDocumentSaveStatus("saved")');
-  expect(appSource).toContain('setDocumentSaveStatus("conflict")');
-  expect(appSource).toContain('setDocumentSaveStatus("error")');
-  expect(appSource).toContain("projectDocumentRevisions(disk) !== projectDocumentRevisions(documents)");
-  expect(appSource).toContain("activeOpsNode?: CanvasNode");
 });
 
 test("makes terminal workspaces agent-first without changing shell panes", () => {
@@ -1070,39 +773,6 @@ test("keeps project creation by Projects and removes the duplicate agent action"
   expect(sidebarSource).not.toContain('label="New agent"');
   expect(sidebarSource).toContain('className={`wj-sidebar-project${active ? " selected" : ""}`}');
   expect(sidebarSource).not.toContain("wj-sidebar-children");
-});
-
-test("sending from a disconnected chat resumes and submits in one action", () => {
-  const spawnSource = appSource.slice(
-    appSource.indexOf("const spawnAgent"),
-    appSource.indexOf("const saveBot"),
-  );
-  const sendSource = appSource.slice(
-    appSource.indexOf("const sendAgentPrompt"),
-    appSource.indexOf("const prepareAgentHandoff"),
-  );
-  const resumeSource = appSource.slice(
-    appSource.indexOf("const resumeAgent"),
-    appSource.indexOf("const savePaneData"),
-  );
-
-  expect(sendSource).toContain('runtime.status === "disconnected"');
-  expect(sendSource).toContain("return resumeAgent(runtime, prompt, displayPrompt, images)");
-  expect(spawnSource).toContain("const launchPrompt = taskPrompt.trim()");
-  expect(spawnSource).toContain("? botStandingPrompt(taskPrompt, bot?.snapshot)");
-  expect(sendSource).toContain("provider: profile.provider, model: profile.model, thinking: profile.thinking");
-  expect(sendSource).toContain("const latest = current[runtime.nodeId]");
-  expect(sendSource).toContain("if (!latest) return current");
-  expect(sendSource).toContain("messages: mergeAgentMessages(latest.messages, [userMessage])");
-  expect(resumeSource).toContain("resumeSessionId: priorSessionId");
-  expect(resumeSource).toContain("prompt: effectivePrompt");
-  expect(resumeSource).toContain("botStandingPrompt(submittedPrompt, snapshot)");
-  expect(resumeSource).toContain('checkpointPrompt(task, opsActionPrompt(task, "assign"))');
-  expect(resumeSource).toContain("card.reviewerId === runtime.nodeId");
-  expect(resumeSource).not.toContain("slice(-8000)");
-  expect(resumeSource).toContain("chatPreview:");
-  expect(resumeSource).not.toContain("chatMessages:");
-  expect(resumeSource).toContain("return true");
 });
 
 test("keeps project navigation flat and preserves project activation", () => {
@@ -1222,53 +892,11 @@ test("activates Plan only for meaningful state, existing documents, or explicit 
       tdd: { kind: "tdd", path: "", exists: false, content: "", revision: "missing", format: "missing", warnings: [] },
     },
   })).toBe(true);
-
-  expect(appSource).toContain("planActiveCanvasIdsRef.current.has(activeCanvas.id)");
-  expect(appSource).toContain('if (nextSurface === "ops") activatePlan()');
-  expect(appSource).toContain("if (!project?.path || !planActive) return");
-  expect(appSource).toContain("activeCanvas && activeProject && planActiveCanvasIdsRef.current.has(activeCanvas.id)");
-  expect(appSource).toContain("hasProjectPlanDocuments(next)");
 });
 
-test("reconciles worker reports and starts repair agents only for integration failures", () => {
-  const reconciliationSource = appSource.slice(
-    appSource.indexOf("const reconcileReportedTask"),
-    appSource.indexOf("const removeSelectedProject"),
-  );
-  expect(reconciliationSource).toContain('callCore<GitWorktreeIntegrate>("git_worktree_integrate"');
-  expect(reconciliationSource).toContain('result.status === "integrated" || result.status === "empty"');
-  expect(reconciliationSource).toContain('if (result.status === "target_dirty")');
-  expect(reconciliationSource).toContain('recordReconciliation("retrying"');
-  expect(reconciliationSource).not.toContain("Automatic reconciliation exhausted");
-  expect(reconciliationSource).toContain('result.status === "source_dirty"');
-  expect(reconciliationSource).toContain('result.status === "orphaned_source"');
-  expect(reconciliationSource).toContain('event.id.startsWith("automatic:legacy-recovery-complete:")');
-  expect(reconciliationSource).toContain("preserved the divergent orphan directory as a separate audit artifact");
-  expect(reconciliationSource).toContain('recordReconciliation("awaiting_repair", result.message, "legacy_recovery")');
-  expect(reconciliationSource).toContain("Reconciliation rolled back a Git conflict");
-  expect(reconciliationSource).toContain('startAgentForOpsTask(card, repairPrompt, "worker")');
-  expect(reconciliationSource).not.toContain("runOpsVerification(candidate)");
-  expect(reconciliationSource).not.toContain("startReviewerForOpsTask(candidate)");
+test("shows where automatic reconciliation stands and offers a repair", () => {
   expect(paritySource).toContain("Worker results and automatic reconciliation state.");
   expect(paritySource).toContain("Send repair task");
-});
-
-test("runs one project recovery agent before reconciling legacy task cards", () => {
-  const recoverySource = appSource.slice(
-    appSource.indexOf("const recoveryCards = opsState.cards.filter"),
-    appSource.indexOf("const reviewColumnIds = new Set", appSource.indexOf("const recoveryCards = opsState.cards.filter")),
-  );
-  expect(recoverySource).toContain('card.reconciliation.reason === "legacy_recovery"');
-  expect(recoverySource).toContain('project recovery must resolve it without discarding files.');
-  expect(recoverySource).toContain("recoveryCardIds.has(card.id)");
-  expect(recoverySource).toContain('event.id.startsWith("automatic:legacy-recovery-complete:")');
-  expect(recoverySource).toContain("legacyRecoveryRuntimeRef.current.get(activeProject.id)");
-  expect(recoverySource).toContain("legacyRecoverySpawnPendingRef.current.has(activeProject.id)");
-  expect(recoverySource).not.toContain("if (recoveryEvent) legacyRecoverySpawnPendingRef.current.delete");
-  expect(recoverySource).toContain("Act as the single project reconciler");
-  expect(recoverySource).toContain("not clearly attributable to a listed legacy task as active work");
-  expect(recoverySource.match(/spawnAgent\(/g)).toHaveLength(1);
-  expect(recoverySource).toContain('status: "queued"');
 });
 
 test("migrates legacy verification state without starting redundant verification jobs", () => {
@@ -1355,24 +983,6 @@ test("migrates legacy verification state without starting redundant verification
     endedAt: "2026-08-03T10:02:00Z",
     message: "Verification was interrupted when wheeljack restarted.",
   });
-  const activationSource = appSource.slice(
-    appSource.indexOf("const activateCanvas"),
-    appSource.indexOf("const refreshProjectData"),
-  );
-  const hydrationSource = appSource.slice(
-    appSource.indexOf("const hydrateRuntimes"),
-    appSource.indexOf("const pickProject"),
-  );
-  expect(activationSource).toContain("hydrateRuntimes(runtimeNodes, sessions)");
-  expect(hydrationSource).toContain('"session_statuses"');
-  expect(activationSource).toContain("const recoveredVerification =");
-  expect(activationSource).toContain("await persistOpsQueued(nextOps, nextCanvas");
-  expect(activationSource).toContain("recoverOpsVerificationRuns(");
-  expect(activationSource).toContain('card.report && card.verificationRun?.status === "running"');
-  const checkSource = appSource.slice(appSource.indexOf("const refreshChecks"), appSource.indexOf("const reconcileReportedTask"));
-  expect(checkSource).toContain('"session_statuses"');
-  expect(checkSource).toContain("finishVerification(item, run.sessionId");
-  expect(appSource).not.toContain("const _runOpsVerification");
 
   const merged = mergeProjectDocuments(state, {
     projectPath: "C:\\repo",
@@ -1424,11 +1034,6 @@ test("resolves task and persisted workspaces without falling back from a closed 
     [{ path: "C:\\repo" }, { path: "C:\\task-worktree" }],
     "C:\\repo",
   )).toBeUndefined();
-  const laneValidationSource = appSource.slice(
-    appSource.indexOf("async function ensureOpsTaskLane"),
-    appSource.indexOf("const consumeOpsEvents"),
-  );
-  expect(laneValidationSource).toContain("!workspacePathsEqual(task.taskLane.cwd, canonicalCwd)");
 });
 
 test("extracts legacy bundles and requests staged project-plan controls", () => {
@@ -1442,21 +1047,6 @@ test("extracts legacy bundles and requests staged project-plan controls", () => 
     },
   });
   expect(parseProjectDocumentProposal('wheeljack.project_documents {"requestId":"request-2","documents":{"prd":"# Product","tdd":"# Design"}}')).toBeUndefined();
-  expect(appSource).toContain('request.kind === "bundle" ? "Review agent project plan"');
-  expect(appSource).toContain("contents: {}, timeout");
-  expect(appSource).toContain("Emit each line as soon as that document is complete");
-  expect(appSource).toContain("...kinds.map((documentKind) => `wheeljack.project_document");
-  expect(appSource).toContain("the combined markdown under 36,000 characters");
-  expect(appSource).toContain("Review partial agent project plan");
-  expect(appSource).toContain("The completed proposals are ready for review");
-  expect(appSource).toContain("within ten minutes");
-  expect(appSource).toContain("}, 600_000);");
-  expect(appSource).toContain("Bootstrap this project's missing plan documents");
-  expect(appSource).toContain("wheeljack-kanban: 1");
-  expect(appSource).toContain("use a concise action title on the `- [ ]` line");
-  expect(appSource).toContain("Cards requiring contract backfill");
-  expect(appSource).toContain("repository-valid non-empty verificationCommand");
-  expect(appSource).toContain("await spawnAgent(prompt, undefined, displayPrompt)");
 });
 
 test("normalizes persisted UI scale to supported zoom steps", () => {
@@ -1503,9 +1093,3 @@ test("keeps failed turns failed and opens Pi for provider-owned repair", () => {
   expect(paritySource).not.toContain("const [agentRailCollapsed");
 });
 
-test("keeps restart recovery in paged SQLite history instead of canvas chat copies", () => {
-  expect(appSource).toContain('"session_transcript_page"');
-  expect(appSource).toContain("historyBeforeSeq");
-  expect(appSource).toContain("chatPreview:");
-  expect(appSource).not.toContain("chatMessages: serializeAgentMessages");
-});

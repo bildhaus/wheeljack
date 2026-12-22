@@ -160,6 +160,7 @@ pub(crate) struct UsageDashboard {
 #[derive(Debug, Deserialize, Default)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct UsageDashboardRequest {
     from: Option<String>,
     to: Option<String>,
@@ -322,8 +323,10 @@ pub(crate) fn ingest_agent_usage_line(
     Ok(changed)
 }
 
-pub(crate) fn query_usage_dashboard(db: &Connection, payload: Value) -> Result<Value> {
-    let request = serde_json::from_value::<UsageDashboardRequest>(payload)?;
+pub(crate) fn query_usage_dashboard(
+    db: &Connection,
+    request: UsageDashboardRequest,
+) -> Result<UsageDashboard> {
     validate_usage_filter(request.from.as_deref(), "from")?;
     validate_usage_filter(request.to.as_deref(), "to")?;
     for (value, name) in [
@@ -473,15 +476,18 @@ pub(crate) fn query_usage_dashboard(db: &Connection, payload: Value) -> Result<V
         coverage,
         options,
     };
-    Ok(serde_json::to_value(dashboard)?)
+    Ok(dashboard)
 }
 
-pub(crate) fn set_usage_billing_override(db: &Connection, payload: Value) -> Result<Value> {
-    let adapter_id = bounded_profile_value(payload.get("adapterId"), "adapterId")?;
-    let provider_id = bounded_profile_value(payload.get("providerId"), "providerId")?;
-    let billing_kind = match payload.get("billingKind").and_then(Value::as_str) {
-        Some("api") => "metered",
-        Some("subscription") => "subscription",
+pub(crate) fn set_usage_billing_override(
+    db: &Connection,
+    request: &UsageBillingOverrideRequest,
+) -> Result<UsageBillingOverrideDto> {
+    let adapter_id = bounded_profile_value(Some(&json!(request.adapter_id)), "adapterId")?;
+    let provider_id = bounded_profile_value(Some(&json!(request.provider_id)), "providerId")?;
+    let billing_kind = match request.billing_kind.as_str() {
+        "api" => "metered",
+        "subscription" => "subscription",
         _ => bail!("billingKind must be api or subscription"),
     };
     let mut overrides = load_usage_billing_overrides(db)?;
@@ -490,18 +496,24 @@ pub(crate) fn set_usage_billing_override(db: &Connection, payload: Value) -> Res
         billing_kind.to_string(),
     );
     persist_usage_billing_overrides(db, &overrides)?;
-    Ok(json!({
-        "adapterId": adapter_id,
-        "providerId": provider_id,
-        "billingKind": if billing_kind == "metered" { "api" } else { "subscription" },
-    }))
+    Ok(UsageBillingOverrideDto {
+        adapter_id,
+        provider_id,
+        billing_kind: if billing_kind == "metered" {
+            "api"
+        } else {
+            "subscription"
+        },
+    })
 }
 
-pub(crate) fn clear_usage_data(db: &mut Connection) -> Result<Value> {
+pub(crate) fn clear_usage_data(db: &mut Connection) -> Result<UsageClearDto> {
     let tx = db.transaction()?;
     let deleted = tx.execute("DELETE FROM usage_records", [])?;
     tx.commit()?;
-    Ok(json!({ "deletedRecords": deleted }))
+    Ok(UsageClearDto {
+        deleted_records: deleted,
+    })
 }
 
 pub(crate) fn sanitize_usage_billing_overrides(value: &Value) -> Option<Value> {

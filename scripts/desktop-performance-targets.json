@@ -2,14 +2,14 @@
   "version": 1,
   "bundle": {
     "ceiling": {
-      "initialJsBytes": 1734000,
-      "largestJsChunkBytes": 1354000,
-      "totalJsBytes": 1845000
+      "initialJsBytes": 1100000,
+      "largestJsChunkBytes": 670000,
+      "totalJsBytes": 1435000
     },
     "target": {
-      "initialJsBytes": 1250000,
-      "largestJsChunkBytes": 900000,
-      "totalJsBytes": 1550000
+      "initialJsBytes": 900000,
+      "largestJsChunkBytes": 500000,
+      "totalJsBytes": 1250000
     }
   },
   "startup": {

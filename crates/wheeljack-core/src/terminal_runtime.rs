@@ -247,17 +247,6 @@ pub(crate) enum StructuredTerminationReason {
     Shutdown,
 }
 
-impl StructuredTerminationReason {
-    pub(crate) fn parse(value: &str) -> Result<Self> {
-        match value {
-            "completed" => Ok(Self::Completed),
-            "canceled" => Ok(Self::Canceled),
-            "shutdown" => Ok(Self::Shutdown),
-            _ => bail!("unsupported structured termination reason: {value}"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StructuredProtocol {
     ClaudeStreamJson,
@@ -644,6 +633,7 @@ impl StructuredSseDriver {
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct SpawnSessionRequest {
     pub(crate) node_id: Option<String>,
     pub(crate) node_title: Option<String>,
@@ -651,6 +641,7 @@ pub(crate) struct SpawnSessionRequest {
     pub(crate) command: Option<String>,
     pub(crate) shell_command: Option<String>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub(crate) args: Vec<String>,
     pub(crate) cwd: Option<String>,
     pub(crate) rows: Option<u16>,
@@ -695,12 +686,14 @@ pub(crate) struct SessionDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct StructuredAgentSpawnRequest {
     pub(crate) node_id: String,
     #[serde(default)]
     pub(crate) node_title: Option<String>,
     pub(crate) adapter_id: String,
     #[serde(default = "default_session_intent")]
+    #[cfg_attr(test, ts(as = "Option<String>", optional))]
     pub(crate) intent: String,
     #[serde(default)]
     pub(crate) canvas_id: Option<String>,
@@ -712,15 +705,19 @@ pub(crate) struct StructuredAgentSpawnRequest {
     #[serde(default)]
     pub(crate) parent_session_id: Option<String>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<u8>", optional))]
     pub(crate) autonomy_depth: u8,
     #[serde(default, alias = "command")]
     pub(crate) launch_command: Option<String>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub(crate) args: Vec<String>,
     pub(crate) cwd: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<String>", optional))]
     pub(crate) prompt: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub(crate) image_paths: Vec<String>,
     #[serde(default)]
     pub(crate) prompt_delivery: Option<String>,
@@ -791,6 +788,7 @@ pub(crate) struct StructuredAgentProtocolUpdateEvent {
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct AgentProtocolParseRequest {
     pub(crate) adapter_id: String,
     #[serde(default)]
@@ -804,6 +802,7 @@ pub(crate) struct AgentProtocolParseRequest {
     #[serde(default)]
     pub(crate) line: Option<String>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub(crate) lines: Vec<String>,
     #[serde(default)]
     pub(crate) transcript: Option<Value>,

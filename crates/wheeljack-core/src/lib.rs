@@ -45,11 +45,16 @@ mod attachment_storage;
 mod bento_layout;
 mod bots;
 mod canvas_store;
+mod command_dto;
 mod coordination;
 mod db;
 mod dto;
+mod event_log;
 mod git;
 mod intent;
+mod ops_launch;
+mod ops_orchestrator;
+mod ops_plan;
 mod ops_runtime;
 mod path_helpers;
 mod project_documents;
@@ -72,9 +77,9 @@ use adapters::{adapter_auth_succeeded, current_platform_id, PASTE_THEN_ENTER_SUB
 use adapters::{
     adapter_registry, default_shell_command, detect_adapter_status, discover_adapter_models,
     effective_prompt_injection_for_adapter, finish_adapter_probe, normalize_adapter_manifest,
-    normalize_command_cwd, payload_bytes, persist_adapter_manifest, prepare_adapter_probe,
-    prompt_input_writes_payload, pty_input_blocked_reason, resolve_adapter_command,
-    resolve_adapter_launch, resolve_command, resolve_optional_cwd,
+    normalize_command_cwd, persist_adapter_manifest, prepare_adapter_probe,
+    prompt_input_writes_payload, pty_input_blocked_reason, pty_write_bytes,
+    resolve_adapter_command, resolve_adapter_launch, resolve_command, resolve_optional_cwd,
     resolve_structured_adapter_launch, run_prepared_adapter_probe, split_launch_command,
     verify_adapter,
 };
@@ -86,6 +91,7 @@ use agent_protocol::{
     apply_agent_stream_events, has_active_agent_turn, parse_agent_protocol_line,
     parse_agent_protocol_request, reduce_agent_stream_events, AgentProtocolStreamState,
 };
+use attachment_storage::AttachmentStorageStatus;
 use attachment_storage::{gc_image_attachments, image_attachment_storage_status};
 use bento_layout::build_bento_layout;
 use bots::{delete_bot, list_bots, upsert_bot};
@@ -98,6 +104,7 @@ use canvas_store::{
     save_canvas_layout, sync_canvas_nodes, update_canvas_focus_selection, update_canvas_grid,
     upsert_canvas_node,
 };
+use command_dto::*;
 #[cfg(test)]
 use coordination::DEFAULT_COORDINATION_TASK_LABEL;
 use coordination::{
@@ -109,6 +116,8 @@ use db::{
     recover_interrupted_sessions, retry_sqlite_write, run_migrations, LATEST_SCHEMA_VERSION,
 };
 use dto::*;
+pub use event_log::install_panic_logging;
+use event_log::{capture_panics_in, read_log_tail, EventLog};
 use git::{
     cleanup_git_task_workspaces, ensure_safe_branch_name, git_command, hidden_command,
     integrate_git_worktree, is_git_repo, paths_equivalent, read_git_diff, read_git_head,
@@ -150,6 +159,7 @@ use settings::{
     unwrap_settings_payload,
 };
 use startup_recovery::{begin_startup_run, StartupRecoveryState, StartupRunGuard};
+use state_backup::BackupPreview;
 use terminal_nodes::*;
 use terminal_runtime::*;
 #[cfg(test)]
@@ -166,7 +176,8 @@ use updater::{
 };
 use usage::{
     clear_usage_data, ingest_agent_usage_line, query_usage_dashboard,
-    sanitize_usage_billing_overrides, set_usage_billing_override,
+    sanitize_usage_billing_overrides, set_usage_billing_override, UsageDashboard,
+    UsageDashboardRequest,
 };
 
 const DB_FILE_NAME: &str = "wheeljack.sqlite3";
@@ -217,15 +228,19 @@ const CORE_STOPPED: u8 = 2;
 
 struct EventGate {
     inner: Arc<dyn EventSink>,
+    log: Arc<EventLog>,
+    turns: Arc<ops_orchestrator::TurnTracker>,
     enabled: AtomicBool,
     in_flight: Mutex<usize>,
     idle: Condvar,
 }
 
 impl EventGate {
-    fn new(inner: Arc<dyn EventSink>) -> Self {
+    fn new(inner: Arc<dyn EventSink>, log: Arc<EventLog>) -> Self {
         Self {
             inner,
+            log,
+            turns: Arc::default(),
             enabled: AtomicBool::new(true),
             in_flight: Mutex::new(0),
             idle: Condvar::new(),
@@ -267,6 +282,12 @@ impl EventGate {
 
 impl EventSink for EventGate {
     fn emit(&self, event: &str, payload: &Value) {
+        // Background workers have no caller to return an error to.
+        if event.ends_with("-error") {
+            let message = payload.get("message").and_then(Value::as_str);
+            self.log.write(event, message.unwrap_or("unknown error"));
+        }
+        self.turns.observe(event, payload);
         if let Some(_guard) = self.enter() {
             self.inner.emit(event, payload);
         }
@@ -322,6 +343,11 @@ impl CoreLifecycle {
         }
         *in_flight += 1;
         Some(CoreCallGuard { lifecycle: self })
+    }
+
+    /// False once shutdown has begun, so long work can stop early and let it proceed.
+    fn is_running(&self) -> bool {
+        self.phase.load(Ordering::SeqCst) == CORE_RUNNING
     }
 
     fn begin_shutdown(&self) -> bool {
@@ -606,6 +632,14 @@ fn update_feed_url_from_init(init: &InitOptions) -> String {
     GITHUB_LATEST_RELEASE_URL.to_string()
 }
 
+/// Where a prompt is headed, for the context added to it.
+struct PromptTarget<'a> {
+    canvas_id: Option<&'a str>,
+    node_id: Option<&'a str>,
+    workspace_path: Option<&'a str>,
+    task_id: Option<&'a str>,
+}
+
 struct RouteApproval {
     fingerprint: String,
     target_fingerprint: String,
@@ -815,41 +849,6 @@ impl Drop for StructuredSpawnRollback {
     }
 }
 
-fn spawn_ops_scheduler_worker(
-    db_path: PathBuf,
-    events: Arc<dyn EventSink>,
-    shutdown: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let Ok(db) = open_app_connection(&db_path) else {
-            return;
-        };
-        while !shutdown.load(Ordering::SeqCst) {
-            match tick_ops_scheduler(&db) {
-                Ok(leases) => {
-                    for lease in leases {
-                        if let Ok(payload) = serde_json::to_value(&lease) {
-                            events.emit("ops:scheduler-lease", &payload);
-                        }
-                    }
-                }
-                Err(error) => {
-                    events.emit(
-                        "ops:scheduler-error",
-                        &json!({ "message": format!("{error:#}") }),
-                    );
-                }
-            }
-            for _ in 0..20 {
-                if shutdown.load(Ordering::SeqCst) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-    })
-}
-
 fn spawn_history_maintenance_worker(
     db_path: PathBuf,
     events: Arc<dyn EventSink>,
@@ -915,6 +914,7 @@ pub struct Core {
     startup_run: StartupRunGuard,
     events: Arc<dyn EventSink>,
     event_gate: Arc<EventGate>,
+    log: Arc<EventLog>,
     lifecycle: CoreLifecycle,
     shutdown_cancel: Arc<AtomicBool>,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -924,6 +924,7 @@ pub struct Core {
     adapter_update_approvals: Mutex<HashMap<String, AdapterUpdateApproval>>,
     adapter_updates: Mutex<()>,
     git_mutations: Mutex<()>,
+    ops: ops_orchestrator::OrchestratorState,
 }
 
 impl Core {
@@ -932,6 +933,11 @@ impl Core {
         fs::create_dir_all(&paths.app_data_dir).context("create app data dir")?;
         fs::create_dir_all(&paths.cache_dir).context("create cache dir")?;
         fs::create_dir_all(&paths.update_dir).context("create update dir")?;
+
+        let log = Arc::new(EventLog::new(&paths.app_data_dir));
+        if !init.test_mode {
+            capture_panics_in(log.clone());
+        }
 
         state_backup::restore_on_startup(&paths.app_data_dir);
         let migrated = migrate_app_data(&paths).context("migrate old app data")?;
@@ -953,7 +959,7 @@ impl Core {
 
         let notification_events: Arc<dyn EventSink> =
             Arc::new(NotificationEventSink::new(events, db_path.clone()));
-        let event_gate = Arc::new(EventGate::new(notification_events));
+        let event_gate = Arc::new(EventGate::new(notification_events, log.clone()));
         event_gate.emit(
             "core:ready",
             &json!({
@@ -985,6 +991,7 @@ impl Core {
             startup_run,
             events,
             event_gate,
+            log,
             lifecycle: CoreLifecycle::new(),
             shutdown_cancel: Arc::new(AtomicBool::new(false)),
             workers: Arc::new(Mutex::new(Vec::new())),
@@ -994,13 +1001,9 @@ impl Core {
             adapter_update_approvals: Mutex::new(HashMap::new()),
             adapter_updates: Mutex::new(()),
             git_mutations: Mutex::new(()),
+            ops: Default::default(),
         };
         if !core.test_mode && !core.startup_recovery.safe_mode {
-            core.register_worker(spawn_ops_scheduler_worker(
-                core.paths.db_path(),
-                core.events.clone(),
-                core.shutdown_cancel.clone(),
-            ));
             core.register_worker(spawn_history_maintenance_worker(
                 core.paths.db_path(),
                 core.events.clone(),
@@ -1040,6 +1043,12 @@ impl Core {
         match self.dispatch(&request.command, request.payload) {
             Ok(payload) => response_ok_versioned(&request.id, payload, v2, sequence),
             Err(error) => {
+                // Logged here, not by callers, so a failure the shell chooses to
+                // ignore still leaves a trace.
+                self.log.write(
+                    &format!("command:{}", request.command),
+                    &format!("{}: {}", error.code, error.message),
+                );
                 response_error_versioned(&request.id, &error.code, error.message, v2, sequence)
             }
         }
@@ -1113,320 +1122,31 @@ impl Core {
     }
 
     fn dispatch(&self, command: &str, payload: Value) -> std::result::Result<Value, CommandError> {
-        // Typed commands are declared in `typed_commands.rs`; the rest follow.
-        let payload = match self.dispatch_typed(command, payload) {
-            Ok(result) => return result,
-            Err(payload) => payload,
-        };
-        match command {
-            "core_handshake" => self.core_handshake(payload),
-            "system_diagnostics_run" => self.system_diagnostics_run().map_err(CommandError::failed),
-            "core_status" => Ok(json!({
-                "platform": self.platform,
-                "version": self.version,
-                "appDataDir": self.paths.app_data_dir,
-                "cacheDir": self.paths.cache_dir,
-                "updateDir": self.paths.update_dir,
-                "testMode": self.test_mode,
-                "migrated": self.migrated,
-                "recoveredSessions": self.recovered_sessions,
-                "startupRecovery": self.startup_recovery
-            })),
-            "adapter_list" => self.adapter_list().map_err(CommandError::failed),
-            "adapter_detect" => self.adapter_detect().map_err(CommandError::failed),
-            "adapter_probe" => self.adapter_probe(payload).map_err(CommandError::failed),
-            "adapter_verify" => self.adapter_verify(payload).map_err(CommandError::failed),
-            "adapter_update_preview" => self.adapter_update_preview().map_err(CommandError::failed),
-            "adapter_update_execute" => self
-                .adapter_update_execute(payload)
-                .map_err(CommandError::failed),
-            "adapter_save" => self.adapter_save(payload).map_err(CommandError::failed),
-            "adapter_set_enabled" => self
-                .adapter_set_enabled(payload)
-                .map_err(CommandError::failed),
-            "canvas_apply_patch" => self
-                .canvas_apply_patch(payload)
-                .map_err(CommandError::failed),
-            "canvas_reorder_project" => self
-                .canvas_reorder_project(payload)
-                .map_err(CommandError::failed),
-            "canvas_arrange_grid" => self
-                .canvas_arrange_grid(payload)
-                .map_err(CommandError::failed),
-            "canvas_delete_node" => self
-                .canvas_delete_node(payload)
-                .map_err(CommandError::failed),
-            "canvas_delete_selected" => self
-                .canvas_delete_selected(payload)
-                .map_err(CommandError::failed),
-            "canvas_select_node" => self
-                .canvas_select_node(payload)
-                .map_err(CommandError::failed),
-            "canvas_swap_nodes" => self
-                .canvas_swap_nodes(payload)
-                .map_err(CommandError::failed),
-            "canvas_duplicate_node" => self
-                .canvas_duplicate_node(payload)
-                .map_err(CommandError::failed),
-            "callsign_panel_input_resolve" => self
-                .callsign_panel_input_resolve(payload)
-                .map_err(CommandError::failed),
-            "callsign_panel_input_route" => self
-                .callsign_panel_input_route(payload)
-                .map_err(CommandError::failed),
-            "bot_list" => self.bot_list(payload).map_err(CommandError::failed),
-            "bot_upsert" => self.bot_upsert(payload).map_err(CommandError::failed),
-            "bot_delete" => self.bot_delete(payload).map_err(CommandError::failed),
-            "project_files_list" => self
-                .project_files_list(payload)
-                .map_err(CommandError::failed),
-            "project_documents_read" => self
-                .project_documents_read(payload)
-                .map_err(CommandError::failed),
-            "project_documents_preview_write" => self
-                .project_documents_preview_write(payload)
-                .map_err(|error| CommandError::new("invalid_request", error.to_string())),
-            "project_documents_commit_write" => self
-                .project_documents_commit_write(payload)
-                .map_err(|error| CommandError::new("safety_denied", error.to_string())),
-            "ops_state_get" => self.ops_state_get(payload).map_err(CommandError::failed),
-            "ops_state_save" => self.ops_state_save(payload).map_err(CommandError::failed),
-            "ops_project_state_get" => self
-                .ops_project_state_get(payload)
-                .map_err(CommandError::failed),
-            "ops_project_state_save" => self
-                .ops_project_state_save(payload)
-                .map_err(CommandError::failed),
-            "git_worktree_create" => self
-                .git_worktree_create(payload)
-                .map_err(CommandError::failed),
-            "git_worktree_review" => self
-                .git_worktree_review(payload)
-                .map_err(CommandError::failed),
-            "git_worktree_integrate" => self
-                .git_worktree_integrate(payload)
-                .map_err(CommandError::failed),
-            "git_worktree_remove" => self
-                .git_worktree_remove(payload)
-                .map_err(CommandError::failed),
-            "git_task_workspaces_cleanup" => self
-                .git_task_workspaces_cleanup(payload)
-                .map_err(CommandError::failed),
-            "coordination_board_ensure" => self
-                .coordination_board_ensure(payload)
-                .map_err(CommandError::failed),
-            "coordination_board_sync" => self
-                .coordination_board_sync(payload)
-                .map_err(CommandError::failed),
-            "coordination_board_events" => self
-                .coordination_board_events(payload)
-                .map_err(CommandError::failed),
-            "coordination_checklist_plan" => self
-                .coordination_checklist_plan(payload)
-                .map_err(CommandError::failed),
-            "coordination_prompt_prepare" => self
-                .coordination_prompt_prepare(payload)
-                .map_err(CommandError::failed),
-            "agent_control_authorize" => self
-                .agent_control_authorize(payload)
-                .map_err(CommandError::failed),
-            "agent_control_result" => self
-                .agent_control_result(payload)
-                .map_err(CommandError::failed),
-            "agent_control_audit" => self
-                .agent_control_audit(payload)
-                .map_err(CommandError::failed),
-            "prompt_input_writes" => self
-                .prompt_input_writes(payload)
-                .map_err(CommandError::failed),
-            "session_prompt_send" => self
-                .session_prompt_send(payload)
-                .map_err(CommandError::failed),
-            "session_prompt_submit" => self
-                .session_prompt_submit(payload)
-                .map_err(CommandError::failed),
-            "session_prompt_list" => self
-                .session_prompt_list(payload)
-                .map_err(CommandError::failed),
-            "session_prompt_retry" => self
-                .session_prompt_retry(payload)
-                .map_err(CommandError::failed),
-            "session_prompt_edit" => self
-                .session_prompt_edit(payload)
-                .map_err(CommandError::failed),
-            "session_prompt_cancel" => self
-                .session_prompt_cancel(payload)
-                .map_err(CommandError::failed),
-            "project_lifecycle_inspect" => self
-                .project_lifecycle_inspect(payload)
-                .map_err(CommandError::failed),
-            "project_lifecycle_trust" => self
-                .project_lifecycle_trust(payload)
-                .map_err(CommandError::failed),
-            "project_lifecycle_start" => self
-                .project_lifecycle_start(payload)
-                .map_err(CommandError::failed),
-            "project_lifecycle_stop" => self
-                .project_lifecycle_stop(payload)
-                .map_err(CommandError::failed),
-            "project_lifecycle_runs" => self
-                .project_lifecycle_runs(payload)
-                .map_err(CommandError::failed),
-            "project_lifecycle_current" => self
-                .project_lifecycle_current(payload)
-                .map_err(CommandError::failed),
-            "project_lifecycle_logs" => self
-                .project_lifecycle_logs(payload)
-                .map_err(CommandError::failed),
-            "pty_input_blocked_reason" => self
-                .pty_input_blocked_reason(payload)
-                .map_err(CommandError::failed),
-            "agent_structured_spawn" => self
-                .agent_structured_spawn(payload)
-                .map_err(CommandError::failed),
-            "agent_models_list" => self
-                .agent_models_list(payload)
-                .map_err(CommandError::failed),
-            "agent_structured_prompt" => self
-                .agent_structured_prompt(payload)
-                .map_err(CommandError::failed),
-            "agent_structured_respond" => self
-                .agent_structured_respond(payload)
-                .map_err(CommandError::failed),
-            "agent_structured_cancel" => self
-                .agent_structured_cancel(payload)
-                .map_err(CommandError::failed),
-            "agent_structured_kill" => self
-                .agent_structured_kill(payload)
-                .map_err(CommandError::failed),
-            "agent_structured_terminal_attach" => self
-                .agent_structured_terminal_attach(payload)
-                .map_err(CommandError::failed),
-            "agent_protocol_parse" => self
-                .agent_protocol_parse(payload)
-                .map_err(CommandError::failed),
-            "bento_layout" => self.bento_layout(payload).map_err(CommandError::failed),
-            "browser_detect_local_preview_urls" => self
-                .browser_detect_local_preview_urls(payload)
-                .map_err(CommandError::failed),
-            "intent_parse" => self.intent_parse(payload).map_err(CommandError::failed),
-            "intent_execute" => self.intent_execute(payload).map_err(CommandError::failed),
-            "orchestrator_route" => self
-                .orchestrator_route(payload)
-                .map_err(CommandError::failed),
-            "route_preview" => self
-                .route_preview(payload)
-                .map_err(|error| CommandError::new("invalid_request", error.to_string())),
-            "route_execute" => self
-                .route_execute(payload)
-                .map_err(|error| CommandError::new("safety_denied", error.to_string())),
-            "orchestrator_harness_prompt" => self
-                .orchestrator_harness_prompt(payload)
-                .map_err(CommandError::failed),
-            "orchestrator_tool_plan_parse" => self
-                .orchestrator_tool_plan_parse(payload)
-                .map_err(CommandError::failed),
-            "orchestrator_tool_plan_intent" => self
-                .orchestrator_tool_plan_intent(payload)
-                .map_err(CommandError::failed),
-            "pty_spawn" => self.pty_spawn(payload).map_err(CommandError::failed),
-            "pty_write" => self.pty_write(payload).map_err(CommandError::failed),
-            "pty_resize" => self.pty_resize(payload).map_err(CommandError::failed),
-            "pty_kill" => self.pty_kill(payload).map_err(CommandError::failed),
-            "session_statuses" => self.session_statuses(payload).map_err(CommandError::failed),
-            "session_kill" => self.session_kill(payload).map_err(CommandError::failed),
-            "session_transcript" => self
-                .session_transcript(payload)
-                .map_err(CommandError::failed),
-            "session_event_append" => self
-                .session_event_append(payload)
-                .map_err(CommandError::failed),
-            "activity_list" => self.activity_list(payload).map_err(CommandError::failed),
-            "activity_mark_read" => self
-                .activity_mark_read(payload)
-                .map_err(CommandError::failed),
-            "activity_clear" => self.activity_clear().map_err(CommandError::failed),
-            "terminal_session_index" => self
-                .terminal_session_index(payload)
-                .map_err(CommandError::failed),
-            "terminal_transcripts_clear" => self
-                .terminal_transcripts_clear(payload)
-                .map_err(CommandError::failed),
-            "terminal_session_mark_exited" => self
-                .terminal_session_mark_exited(payload)
-                .map_err(CommandError::failed),
-            "terminal_pending_prompt_clear" => self
-                .terminal_pending_prompt_clear(payload)
-                .map_err(CommandError::failed),
-            "terminal_transcript_append" => self
-                .terminal_transcript_append(payload)
-                .map_err(CommandError::failed),
-            "terminal_worktree_assign" => self
-                .terminal_worktree_assign(payload)
-                .map_err(CommandError::failed),
-            "session_clear_transcripts" => self
-                .session_clear_transcripts()
-                .map_err(CommandError::failed),
-            "attachment_storage_status" => self
-                .attachment_storage_status()
-                .map_err(CommandError::failed),
-            "attachment_gc" => self.attachment_gc().map_err(CommandError::failed),
-            "usage_dashboard" => self.usage_dashboard(payload).map_err(CommandError::failed),
-            "usage_billing_override_set" => self
-                .usage_billing_override_set(payload)
-                .map_err(CommandError::failed),
-            "usage_clear" => self.usage_clear().map_err(CommandError::failed),
-            "state_backup_export" => self
-                .state_backup_export(payload)
-                .map_err(CommandError::failed),
-            "state_bundle_export" | "state_bundle_preview" | "state_bundle_restore" => self
-                .state_bundle_command(command, payload)
-                .map_err(CommandError::failed),
-            "state_bundle_status" => Ok(state_backup::restore_status(&self.paths.app_data_dir)),
-            "settings_export" => self.settings_export().map_err(CommandError::failed),
-            "settings_import" => self.settings_import(payload).map_err(CommandError::failed),
-            "updater_platform" => self.updater_platform().map_err(CommandError::failed),
-            "updater_status" => self.updater_status().map_err(CommandError::failed),
-            "updater_check" => self.updater_check().map_err(CommandError::failed),
-            "updater_download" => self.updater_download().map_err(CommandError::failed),
-            "updater_recovery_error" => self.updater_recovery_error().map_err(CommandError::failed),
-            "smoke_slow" if self.test_mode => {
-                self.smoke_slow(payload).map_err(CommandError::failed)
-            }
-            "smoke_recover_interrupted_session" if self.test_mode => self
-                .smoke_recover_interrupted_session()
-                .map_err(CommandError::failed),
-            other => Err(CommandError::new(
-                "unsupported_command",
-                format!("{other} is not supported by wheeljack-core"),
-            )),
+        let hidden = command.starts_with("smoke_") && !self.test_mode;
+        if let Some(result) = (!hidden)
+            .then(|| self.dispatch_typed(command, payload))
+            .flatten()
+        {
+            return result;
         }
+        Err(CommandError::new(
+            "unsupported_command",
+            format!("{command} is not supported by wheeljack-core"),
+        ))
     }
 
-    fn core_handshake(&self, payload: Value) -> std::result::Result<Value, CommandError> {
-        let supported = payload
-            .get("supportedVersions")
-            .and_then(Value::as_array)
-            .map(|versions| {
-                versions
-                    .iter()
-                    .filter_map(Value::as_u64)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_else(|| vec![1]);
+    fn core_handshake(&self, request: CoreHandshakeRequest) -> Result<CoreHandshakeDto> {
+        let supported = request.supported_versions.unwrap_or_else(|| vec![1]);
         let protocol_version = if supported.contains(&2) {
             2
         } else if supported.contains(&1) {
             1
         } else {
-            return Err(CommandError::new(
-                "invalid_request",
-                "no mutually supported protocol version",
-            ));
+            bail!("no mutually supported protocol version");
         };
-        Ok(json!({
-            "protocolVersion": protocol_version,
-            "capabilities": [
+        Ok(CoreHandshakeDto {
+            protocol_version,
+            capabilities: vec![
                 "typed-agent-core",
                 "route-confirmation",
                 "route-target-details-v1",
@@ -1437,17 +1157,31 @@ impl Core {
                 "git-diff-v1",
                 "git-worktrees",
                 "git-task-lanes-v1",
-                "session-recovery"
-                ,"adapter-readiness-v1",
+                "session-recovery",
+                "adapter-readiness-v1",
                 "prompt-delivery-v1",
                 "session-intent-v1",
                 "project-lifecycle-v1",
-                "system-diagnostics-v1"
-            ]
-        }))
+                "system-diagnostics-v1",
+            ],
+        })
     }
 
-    fn system_diagnostics_run(&self) -> Result<Value> {
+    fn core_status(&self, _: NoRequest) -> Result<CoreStatusDto> {
+        Ok(CoreStatusDto {
+            platform: self.platform.clone(),
+            version: self.version.clone(),
+            app_data_dir: self.paths.app_data_dir.clone(),
+            cache_dir: self.paths.cache_dir.clone(),
+            update_dir: self.paths.update_dir.clone(),
+            test_mode: self.test_mode,
+            migrated: self.migrated,
+            recovered_sessions: self.recovered_sessions,
+            startup_recovery: self.startup_recovery.clone(),
+        })
+    }
+
+    fn system_diagnostics_run(&self, _: NoRequest) -> Result<SystemDiagnosticsDto> {
         let db = self.lock_db()?;
         let sqlite: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
         let running_sessions: i64 = db.query_row(
@@ -1473,41 +1207,60 @@ impl Core {
             ("updates", &self.paths.update_dir),
         ]
         .into_iter()
-        .map(|(name, path)| {
-            json!({
-                "name": name,
-                "ok": path.is_dir(),
-                "path": path,
-            })
+        .map(|(name, path)| SystemDiagnosticsDirectoryDto {
+            name,
+            ok: path.is_dir(),
+            path: path.clone(),
         })
         .collect::<Vec<_>>();
-        Ok(json!({
-            "ok": sqlite == "ok" && directory_checks.iter().all(|check| check.get("ok") == Some(&Value::Bool(true))),
-            "checkedAt": now(),
-            "core": { "version": self.version, "platform": self.platform },
-            "database": { "ok": sqlite == "ok", "quickCheck": sqlite, "schemaVersion": LATEST_SCHEMA_VERSION },
-            "directories": directory_checks,
-            "runtime": {
-                "runningSessions": running_sessions,
-                "unresolvedPromptDeliveries": pending_prompts,
-                "activeLifecycleRuns": active_lifecycle,
-                "structuredProcesses": self.structured_agent_sessions.lock().map(|sessions| sessions.len()).unwrap_or_default(),
-                "ptyProcesses": self.pty_sessions.lock().map(|sessions| sessions.len()).unwrap_or_default()
-            }
-        }))
+        Ok(SystemDiagnosticsDto {
+            ok: sqlite == "ok" && directory_checks.iter().all(|check| check.ok),
+            checked_at: now(),
+            core: SystemDiagnosticsCoreDto {
+                version: self.version.clone(),
+                platform: self.platform.clone(),
+            },
+            database: SystemDiagnosticsDatabaseDto {
+                ok: sqlite == "ok",
+                quick_check: sqlite,
+                schema_version: i64::from(LATEST_SCHEMA_VERSION),
+            },
+            directories: directory_checks,
+            runtime: SystemDiagnosticsRuntimeDto {
+                running_sessions,
+                unresolved_prompt_deliveries: pending_prompts,
+                active_lifecycle_runs: active_lifecycle,
+                structured_processes: self
+                    .structured_agent_sessions
+                    .lock()
+                    .map(|sessions| sessions.len())
+                    .unwrap_or_default(),
+                pty_processes: self
+                    .pty_sessions
+                    .lock()
+                    .map(|sessions| sessions.len())
+                    .unwrap_or_default(),
+            },
+        })
     }
 
-    fn smoke_slow(&self, payload: Value) -> Result<Value> {
-        let delay_ms = payload
-            .get("delayMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(250)
-            .min(2_000);
+    fn diagnostics_log_write(&self, request: DiagnosticsLogWriteRequest) -> Result<()> {
+        self.log
+            .write(&format!("shell:{}", request.source), &request.message);
+        Ok(())
+    }
+
+    fn diagnostics_log_tail(&self, _request: NoRequest) -> Result<Vec<String>> {
+        Ok(read_log_tail(&self.paths.app_data_dir, 100))
+    }
+
+    fn smoke_slow(&self, request: SmokeSlowRequest) -> Result<SmokeSlowDto> {
+        let delay_ms = request.delay_ms.unwrap_or(250).min(2_000);
         thread::sleep(Duration::from_millis(delay_ms));
-        Ok(json!({ "delayMs": delay_ms }))
+        Ok(SmokeSlowDto { delay_ms })
     }
 
-    fn smoke_recover_interrupted_session(&self) -> Result<Value> {
+    fn smoke_recover_interrupted_session(&self, _: NoRequest) -> Result<SmokeRecoveryDto> {
         let suffix = id("smoke_recovery");
         let project_id = format!("project_smoke_recovery_{suffix}");
         let canvas_id = format!("canvas_smoke_recovery_{suffix}");
@@ -1585,72 +1338,56 @@ impl Core {
             })
             .unwrap_or_default();
 
-        Ok(json!({
-            "recoveredSessions": recovered_sessions,
-            "sessionId": session_id,
-            "nodeId": node_id,
-            "sessionStatus": session_status,
-            "nodeStatus": node_data.get("status").and_then(Value::as_str).unwrap_or_default(),
-            "transcriptText": transcript_text
-        }))
+        Ok(SmokeRecoveryDto {
+            recovered_sessions,
+            session_id,
+            node_id,
+            session_status,
+            node_status: node_data
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            transcript_text,
+        })
     }
 
-    fn adapter_list(&self) -> Result<Value> {
+    fn adapter_list(&self, _: NoRequest) -> Result<Vec<AdapterDto>> {
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(adapter_registry(&db)?)?)
+        adapter_registry(&db)
     }
 
-    fn adapter_detect(&self) -> Result<Value> {
+    fn adapter_detect(&self, _: NoRequest) -> Result<Vec<AdapterDto>> {
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(
-            adapter_registry(&db)?
-                .into_iter()
-                .map(detect_adapter_status)
-                .collect::<Vec<_>>(),
-        )?)
+        Ok(adapter_registry(&db)?
+            .into_iter()
+            .map(detect_adapter_status)
+            .collect::<Vec<_>>())
     }
 
-    fn adapter_probe(&self, payload: Value) -> Result<Value> {
-        let adapter_id = required_str(&payload, "adapterId")?;
-        let launch_args = payload
-            .get("args")
-            .cloned()
-            .map(serde_json::from_value::<Vec<String>>)
-            .transpose()?
-            .unwrap_or_default();
-        let launch_config = serde_json::from_value::<AdapterLaunchConfig>(payload.clone())?;
+    fn adapter_probe(&self, request: AdapterProbeRequest) -> Result<AdapterProbeDto> {
+        let adapter_id = required(&request.adapter_id, "adapterId")?;
+        let launch_args = request.args.clone().unwrap_or_default();
+        let launch_config = request.launch.clone();
         let prepared = {
             let db = self.lock_db()?;
             prepare_adapter_probe(&db, adapter_id, &launch_args, &launch_config)?
         };
         let probe = run_prepared_adapter_probe(&prepared);
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(finish_adapter_probe(
-            &db, probe, &prepared,
-        )?)?)
+        finish_adapter_probe(&db, probe, &prepared)
     }
 
-    fn adapter_verify(&self, payload: Value) -> Result<Value> {
-        let adapter_id = required_str(&payload, "adapterId")?;
-        let cwd = payload.get("cwd").and_then(Value::as_str);
-        let launch_args = payload
-            .get("args")
-            .cloned()
-            .map(serde_json::from_value::<Vec<String>>)
-            .transpose()?
-            .unwrap_or_default();
-        let launch_config = serde_json::from_value::<AdapterLaunchConfig>(payload.clone())?;
+    fn adapter_verify(&self, request: AdapterVerifyRequest) -> Result<AdapterProbeDto> {
+        let adapter_id = required(&request.adapter_id, "adapterId")?;
+        let cwd = request.cwd.as_deref();
+        let launch_args = request.args.clone().unwrap_or_default();
+        let launch_config = request.launch.clone();
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(verify_adapter(
-            &db,
-            adapter_id,
-            cwd,
-            &launch_args,
-            &launch_config,
-        )?)?)
+        verify_adapter(&db, adapter_id, cwd, &launch_args, &launch_config)
     }
 
-    fn adapter_update_preview(&self) -> Result<Value> {
+    fn adapter_update_preview(&self, _: NoRequest) -> Result<AdapterUpdatePreviewDto> {
         let (adapters, active_adapter_ids) = {
             let db = self.lock_db()?;
             (adapter_registry(&db)?, running_adapter_ids(&db)?)
@@ -1672,16 +1409,19 @@ impl Core {
                 },
             );
         }
-        Ok(json!({
-            "confirmationToken": confirmation_token,
-            "requiresConfirmation": confirmation_token.is_some(),
-            "updates": catalog.updates,
-            "skipped": catalog.skipped,
-        }))
+        Ok(AdapterUpdatePreviewDto {
+            requires_confirmation: confirmation_token.is_some(),
+            confirmation_token,
+            updates: catalog.updates,
+            skipped: catalog.skipped,
+        })
     }
 
-    fn adapter_update_execute(&self, payload: Value) -> Result<Value> {
-        let token = required_str(&payload, "confirmationToken")?;
+    fn adapter_update_execute(
+        &self,
+        request: AdapterUpdateExecuteRequest,
+    ) -> Result<AdapterUpdateExecutionDto> {
+        let token = required(&request.confirmation_token, "confirmationToken")?;
         let approval = self
             .adapter_update_approvals
             .lock()
@@ -1716,28 +1456,21 @@ impl Core {
                 results.push(execute_adapter_update(&plan));
             }
         }
-        Ok(json!({ "results": results }))
+        Ok(AdapterUpdateExecutionDto { results })
     }
 
-    fn adapter_save(&self, payload: Value) -> Result<Value> {
-        let manifest = normalize_adapter_manifest(serde_json::from_value::<AdapterDto>(
-            unwrap_payload(payload, "manifest"),
-        )?);
+    fn adapter_save(&self, request: AdapterSaveRequest) -> Result<AdapterDto> {
+        let manifest = normalize_adapter_manifest(request.manifest);
         if manifest.id == "wheeljack-ui-fixture" && !self.test_mode {
             bail!("wheeljack-ui-fixture is available only in an isolated test profile");
         }
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(persist_adapter_manifest(
-            &db, manifest,
-        )?)?)
+        persist_adapter_manifest(&db, manifest)
     }
 
-    fn adapter_set_enabled(&self, payload: Value) -> Result<Value> {
-        let adapter_id = required_str(&payload, "adapterId")?;
-        let enabled = payload
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .ok_or_else(|| anyhow!("payload.enabled is required"))?;
+    fn adapter_set_enabled(&self, request: AdapterSetEnabledRequest) -> Result<AdapterDto> {
+        let adapter_id = required(&request.adapter_id, "adapterId")?;
+        let enabled = request.enabled;
         if adapter_id == "generic-shell" && !enabled {
             bail!("generic-shell cannot be disabled");
         }
@@ -1752,7 +1485,7 @@ impl Core {
              VALUES (?1, ?2, ?3, COALESCE((SELECT created_at FROM adapter_configs WHERE id = ?1), ?4), ?4)",
             params![manifest.id, serde_json::to_string(&manifest)?, enabled, now()],
         )?;
-        Ok(serde_json::to_value(manifest)?)
+        Ok(manifest)
     }
 
     fn project_list(&self, _request: NoRequest) -> Result<Vec<ProjectDto>> {
@@ -1782,25 +1515,26 @@ impl Core {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    fn bot_list(&self, payload: Value) -> Result<Value> {
-        let project_id = payload
-            .get("projectId")
-            .and_then(Value::as_str)
+    fn bot_list(&self, request: BotListRequest) -> Result<Vec<BotProfileDto>> {
+        let project_id = request
+            .project_id
+            .as_deref()
             .filter(|value| !value.is_empty());
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(list_bots(&db, project_id)?)?)
+        list_bots(&db, project_id)
     }
 
-    fn bot_upsert(&self, payload: Value) -> Result<Value> {
-        let request = serde_json::from_value::<BotUpsertRequest>(payload)?;
+    fn bot_upsert(&self, request: BotUpsertRequest) -> Result<BotProfileDto> {
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(upsert_bot(&db, request)?)?)
+        upsert_bot(&db, request)
     }
 
-    fn bot_delete(&self, payload: Value) -> Result<Value> {
-        let bot_id = required_str(&payload, "botId")?;
+    fn bot_delete(&self, request: BotDeleteRequest) -> Result<BotDeleteDto> {
+        let bot_id = required(&request.bot_id, "botId")?;
         let db = self.lock_db()?;
-        Ok(json!({ "deleted": delete_bot(&db, bot_id)? }))
+        Ok(BotDeleteDto {
+            deleted: delete_bot(&db, bot_id)?,
+        })
     }
 
     fn project_get(&self, request: ProjectIdRequest) -> Result<ProjectDto> {
@@ -1809,20 +1543,22 @@ impl Core {
         load_project_dto(&db, project_id)
     }
 
-    fn project_files_list(&self, payload: Value) -> Result<Value> {
-        let project_path = required_str(&payload, "projectPath")?;
+    fn project_files_list(&self, request: ProjectPathRequest) -> Result<ProjectFileCatalogDto> {
+        let project_path = required(&request.project_path, "projectPath")?;
         let root = resolve_workspace_folder_path(project_path)?;
-        Ok(serde_json::to_value(list_project_files(&root)?)?)
+        list_project_files(&root)
     }
 
-    fn project_documents_read(&self, payload: Value) -> Result<Value> {
-        let project_path = required_str(&payload, "projectPath")?;
-        Ok(serde_json::to_value(read_project_documents(project_path)?)?)
+    fn project_documents_read(&self, request: ProjectPathRequest) -> Result<ProjectDocumentsDto> {
+        let project_path = required(&request.project_path, "projectPath")?;
+        read_project_documents(project_path)
     }
 
-    fn project_documents_preview_write(&self, payload: Value) -> Result<Value> {
-        let request =
-            serde_json::from_value::<ProjectDocumentsWriteRequest>(unwrap_payload(payload, "req"))?;
+    fn project_documents_preview_write(
+        &self,
+        request: Req<ProjectDocumentsWriteRequest>,
+    ) -> Result<ProjectDocumentsWritePreviewDto> {
+        let request = request.req;
         let (writes, diff) = preview_project_document_writes(&request)?;
         let fingerprint = project_document_write_fingerprint(&request.project_path, &writes)?;
         let confirmation_token = Uuid::now_v7().to_string();
@@ -1839,18 +1575,20 @@ impl Core {
                 expires_at: current + ROUTE_CONFIRMATION_TTL,
             },
         );
-        Ok(serde_json::to_value(ProjectDocumentsWritePreviewDto {
+        Ok(ProjectDocumentsWritePreviewDto {
             preview_id: id("document_preview"),
             confirmation_token,
             diff,
             writes,
             requires_confirmation: true,
-        })?)
+        })
     }
 
-    fn project_documents_commit_write(&self, payload: Value) -> Result<Value> {
-        let request =
-            serde_json::from_value::<ProjectDocumentsWriteRequest>(unwrap_payload(payload, "req"))?;
+    fn project_documents_commit_write(
+        &self,
+        request: Req<ProjectDocumentsWriteRequest>,
+    ) -> Result<ProjectDocumentsDto> {
+        let request = request.req;
         let token = request
             .confirmation_token
             .as_deref()
@@ -1873,9 +1611,7 @@ impl Core {
         {
             bail!("project document confirmation token does not match this write");
         }
-        Ok(serde_json::to_value(commit_project_document_writes(
-            &request,
-        )?)?)
+        commit_project_document_writes(&request)
     }
 
     fn project_open(&self, request: ProjectOpenRequest) -> Result<ProjectDto> {
@@ -2064,52 +1800,46 @@ impl Core {
         })
     }
 
-    fn ops_state_get(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
+    fn ops_state_get(&self, request: CanvasIdRequest) -> Result<Option<OpsStateRecord>> {
+        let canvas_id = required(&request.canvas_id, "canvasId")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(load_ops_state(&db, canvas_id)?)?)
+        load_ops_state(&db, canvas_id)
     }
 
-    fn ops_state_save(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
-        let project_id = required_str(&payload, "projectId")?;
-        let state = payload
-            .get("state")
-            .filter(|state| state.is_object())
-            .ok_or_else(|| anyhow!("payload.state must be an object"))?;
-        let expected_revision = payload.get("expectedRevision").and_then(Value::as_u64);
+    fn ops_state_save(&self, request: OpsStateSaveRequest) -> Result<OpsStateRecord> {
+        let canvas_id = required(&request.canvas_id, "canvasId")?;
+        let project_id = required(&request.project_id, "projectId")?;
+        if !request.state.is_object() {
+            bail!("payload.state must be an object");
+        }
+        let state = &request.state;
+        let expected_revision = request.expected_revision;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(save_ops_state(
-            &db,
-            canvas_id,
-            project_id,
-            state,
-            expected_revision,
-        )?)?)
+        save_ops_state(&db, canvas_id, project_id, state, expected_revision)
     }
 
-    fn ops_project_state_get(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
+    fn ops_project_state_get(
+        &self,
+        request: ProjectIdRequest,
+    ) -> Result<Option<ProjectOpsStateRecord>> {
+        let project_id = required(&request.project_id, "projectId")?;
+        self.ops.open_project(project_id);
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(load_project_ops_state(
-            &db, project_id,
-        )?)?)
+        load_project_ops_state(&db, project_id)
     }
 
-    fn ops_project_state_save(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
-        let state = payload
-            .get("state")
-            .filter(|state| state.is_object())
-            .ok_or_else(|| anyhow!("payload.state must be an object"))?;
-        let expected_revision = payload.get("expectedRevision").and_then(Value::as_u64);
+    fn ops_project_state_save(
+        &self,
+        request: ProjectOpsStateSaveRequest,
+    ) -> Result<ProjectOpsStateRecord> {
+        let project_id = required(&request.project_id, "projectId")?;
+        if !request.state.is_object() {
+            bail!("payload.state must be an object");
+        }
+        let state = &request.state;
+        let expected_revision = request.expected_revision;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(save_project_ops_state(
-            &db,
-            project_id,
-            state,
-            expected_revision,
-        )?)?)
+        save_project_ops_state(&db, project_id, state, expected_revision)
     }
 
     fn ops_run_history(&self, request: ProjectIdRequest) -> Result<Vec<OpsRunSession>> {
@@ -2166,34 +1896,6 @@ impl Core {
         load_ops_scheduler_config(&db, project_id)
     }
 
-    fn ops_scheduler_claim(
-        &self,
-        request: OpsSchedulerClaimRequest,
-    ) -> Result<Option<OpsTaskLease>> {
-        let project_id = required_field(&request.project_id, "projectId")?;
-        let owner_id = required_field(&request.owner_id, "ownerId")?;
-        let db = self.lock_db()?;
-        claim_ops_lease(&db, project_id, owner_id)
-    }
-
-    fn ops_scheduler_heartbeat(
-        &self,
-        request: OpsSchedulerHeartbeatRequest,
-    ) -> Result<OpsTaskLease> {
-        let lease_id = required_field(&request.lease_id, "leaseId")?;
-        let owner_id = required_field(&request.owner_id, "ownerId")?;
-        let db = self.lock_db()?;
-        heartbeat_ops_lease(&db, lease_id, owner_id)
-    }
-
-    fn ops_scheduler_finish(&self, request: OpsSchedulerFinishRequest) -> Result<()> {
-        let lease_id = required_field(&request.lease_id, "leaseId")?;
-        let owner_id = required_field(&request.owner_id, "ownerId")?;
-        let state = required_field(&request.state, "state")?;
-        let db = self.lock_db()?;
-        finish_ops_lease(&db, lease_id, owner_id, state)
-    }
-
     fn ops_scheduler_recover(&self, request: OpsSchedulerRecoverRequest) -> Result<OpsTaskLease> {
         let lease_id = required_field(&request.lease_id, "leaseId")?;
         let state = required_field(&request.state, "state")?;
@@ -2215,13 +1917,15 @@ impl Core {
         read_git_diff(&expand_home_path(path))
     }
 
-    fn git_worktree_create(&self, payload: Value) -> Result<Value> {
+    fn git_worktree_create(
+        &self,
+        request: Req<GitWorktreeCreateRequest>,
+    ) -> Result<GitWorktreeCreateResult> {
         let _git_guard = self
             .git_mutations
             .lock()
             .map_err(|_| anyhow!("Git operation lock is poisoned"))?;
-        let req =
-            serde_json::from_value::<GitWorktreeCreateRequest>(unwrap_payload(payload, "req"))?;
+        let req = request.req;
         let project_path = normalize_command_cwd(
             expand_home_path(req.project_path.trim())
                 .canonicalize()
@@ -2257,17 +1961,19 @@ impl Core {
         let cwd = normalize_command_cwd(Path::new(&worktree.path).join(project_relative))
             .to_string_lossy()
             .to_string();
-        Ok(serde_json::to_value(GitWorktreeCreateResult {
+        Ok(GitWorktreeCreateResult {
             worktree,
             status,
             cwd,
             base_commit,
-        })?)
+        })
     }
 
-    fn git_worktree_review(&self, payload: Value) -> Result<Value> {
-        let req =
-            serde_json::from_value::<GitWorktreeReviewRequest>(unwrap_payload(payload, "req"))?;
+    fn git_worktree_review(
+        &self,
+        request: Req<GitWorktreeReviewRequest>,
+    ) -> Result<GitWorktreeReviewResult> {
+        let req = request.req;
         let project_path = normalize_command_cwd(
             expand_home_path(req.project_path.trim())
                 .canonicalize()
@@ -2302,7 +2008,7 @@ impl Core {
         let head_commit = read_git_head(&worktree_path)?;
         let (snapshot_id, changed_files, text, truncated) =
             read_worktree_snapshot(&worktree_path, &base_commit)?;
-        Ok(serde_json::to_value(GitWorktreeReviewResult {
+        Ok(GitWorktreeReviewResult {
             branch: worktree.branch.clone(),
             base_commit,
             head_commit,
@@ -2310,16 +2016,18 @@ impl Core {
             changed_files,
             text,
             truncated,
-        })?)
+        })
     }
 
-    fn git_worktree_remove(&self, payload: Value) -> Result<Value> {
+    fn git_worktree_remove(
+        &self,
+        request: Req<GitWorktreeRemoveRequest>,
+    ) -> Result<GitWorktreeRemoveResult> {
         let _git_guard = self
             .git_mutations
             .lock()
             .map_err(|_| anyhow!("Git operation lock is poisoned"))?;
-        let req =
-            serde_json::from_value::<GitWorktreeRemoveRequest>(unwrap_payload(payload, "req"))?;
+        let req = request.req;
         let project_path = normalize_command_cwd(
             expand_home_path(req.project_path.trim())
                 .canonicalize()
@@ -2354,16 +2062,17 @@ impl Core {
             removable_missing_worktree(&repo_path, &target_path, expected_branch)?
         };
         run_git_worktree_remove(&repo_path, &target_path)?;
-        Ok(serde_json::to_value(GitWorktreeRemoveResult {
+        Ok(GitWorktreeRemoveResult {
             removed_path,
             status: read_git_status(&repo_path, true),
-        })?)
+        })
     }
 
-    fn git_task_workspaces_cleanup(&self, payload: Value) -> Result<Value> {
-        let req = serde_json::from_value::<GitTaskWorkspacesCleanupRequest>(unwrap_payload(
-            payload, "req",
-        ))?;
+    fn git_task_workspaces_cleanup(
+        &self,
+        request: Req<GitTaskWorkspacesCleanupRequest>,
+    ) -> Result<GitTaskWorkspacesCleanupResult> {
+        let req = request.req;
         let project_path = normalize_command_cwd(
             expand_home_path(req.project_path.trim())
                 .canonicalize()
@@ -2400,19 +2109,18 @@ impl Core {
             .git_mutations
             .lock()
             .map_err(|_| anyhow!("Git operation lock is poisoned"))?;
-        Ok(serde_json::to_value(cleanup_git_task_workspaces(
-            &repo_path,
-            &protected_paths,
-        )?)?)
+        cleanup_git_task_workspaces(&repo_path, &protected_paths)
     }
 
-    fn git_worktree_integrate(&self, payload: Value) -> Result<Value> {
+    fn git_worktree_integrate(
+        &self,
+        request: Req<GitWorktreeIntegrateRequest>,
+    ) -> Result<GitWorktreeIntegrateResult> {
         let _git_guard = self
             .git_mutations
             .lock()
             .map_err(|_| anyhow!("Git operation lock is poisoned"))?;
-        let req =
-            serde_json::from_value::<GitWorktreeIntegrateRequest>(unwrap_payload(payload, "req"))?;
+        let req = request.req;
         let project_path = normalize_command_cwd(
             expand_home_path(req.project_path.trim())
                 .canonicalize()
@@ -2432,56 +2140,56 @@ impl Core {
         };
         let expected_branch = req.expected_branch.trim();
         ensure_safe_branch_name(expected_branch)?;
-        Ok(serde_json::to_value(integrate_git_worktree(
+        integrate_git_worktree(
             &target_path,
             &source_path,
             expected_branch,
             &req.base_commit,
             &req.expected_snapshot_id,
-        )?)?)
+        )
     }
 
-    fn coordination_board_ensure(&self, payload: Value) -> Result<Value> {
-        let request = unwrap_payload(payload, "req");
-        Ok(serde_json::to_value(ensure_coordination_board(
-            serde_json::from_value::<CoordinationBoardEnsureRequest>(request)?,
-        )?)?)
+    fn coordination_board_ensure(
+        &self,
+        request: Req<CoordinationBoardEnsureRequest>,
+    ) -> Result<CoordinationBoardFilesDto> {
+        ensure_coordination_board(request.req)
     }
 
-    fn coordination_board_sync(&self, payload: Value) -> Result<Value> {
-        let request = unwrap_payload(payload, "req");
-        Ok(serde_json::to_value(sync_coordination_board(
-            serde_json::from_value::<CoordinationBoardSyncRequest>(request)?,
-        )?)?)
+    fn coordination_board_sync(
+        &self,
+        request: Req<CoordinationBoardSyncRequest>,
+    ) -> Result<CoordinationBoardFilesDto> {
+        sync_coordination_board(request.req)
     }
 
-    fn coordination_board_events(&self, payload: Value) -> Result<Value> {
-        let request = unwrap_payload(payload, "req");
-        Ok(serde_json::to_value(read_coordination_board_events(
-            serde_json::from_value::<CoordinationBoardEventsRequest>(request)?,
-        )?)?)
+    fn coordination_board_events(
+        &self,
+        request: Req<CoordinationBoardEventsRequest>,
+    ) -> Result<CoordinationBoardEventsResponse> {
+        read_coordination_board_events(request.req)
     }
 
-    fn coordination_checklist_plan(&self, payload: Value) -> Result<Value> {
-        let request = unwrap_payload(payload, "req");
-        Ok(serde_json::to_value(plan_coordination_checklists(
-            serde_json::from_value::<CoordinationChecklistPlanRequest>(request)?,
-        )?)?)
+    fn coordination_checklist_plan(
+        &self,
+        request: Req<CoordinationChecklistPlanRequest>,
+    ) -> Result<CoordinationChecklistPlanResponse> {
+        plan_coordination_checklists(request.req)
     }
 
-    fn coordination_prompt_prepare(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
-        let node_id = required_str(&payload, "nodeId")?;
-        let prompt = required_str(&payload, "prompt")?;
-        let workspace_path = payload
-            .get("workspacePath")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let handoff = payload
-            .get("handoff")
-            .and_then(Value::as_str)
+    fn coordination_prompt_prepare(
+        &self,
+        request: CoordinationPromptRequest,
+    ) -> Result<CoordinationPromptDto> {
+        let canvas_id = required(&request.canvas_id, "canvasId")?;
+        let node_id = required(&request.node_id, "nodeId")?;
+        let prompt = required(&request.prompt, "prompt")?;
+        let workspace_path = request.workspace_path.as_deref().unwrap_or_default();
+        let handoff = request
+            .handoff
+            .as_deref()
             .unwrap_or("Prompt delivered by wheeljack.");
-        let task_id = payload.get("taskId").and_then(Value::as_str);
+        let task_id = request.task_id.as_deref();
         let db = self.lock_db()?;
         let canvas = load_canvas(&db, canvas_id)?;
         prepare_coordination_prompt(
@@ -2494,56 +2202,65 @@ impl Core {
         )
     }
 
-    fn agent_control_authorize(&self, payload: Value) -> Result<Value> {
-        let req = serde_json::from_value::<AgentControlRequestDto>(unwrap_payload(payload, "req"))?;
+    fn agent_control_authorize(
+        &self,
+        request: Req<AgentControlRequestDto>,
+    ) -> Result<AgentControlAuthorizationDto> {
+        let req = request.req;
         let result = {
             let db = self.lock_db()?;
             authorize_agent_control(&db, req)?
         };
         self.events
             .emit("agent:control", &serde_json::to_value(&result)?);
-        Ok(serde_json::to_value(result)?)
+        Ok(result)
     }
 
-    fn agent_control_result(&self, payload: Value) -> Result<Value> {
-        let req =
-            serde_json::from_value::<AgentControlResultRequest>(unwrap_payload(payload, "req"))?;
+    fn agent_control_result(
+        &self,
+        request: Req<AgentControlResultRequest>,
+    ) -> Result<AgentControlResultDto> {
+        let req = request.req;
         {
             let db = self.lock_db()?;
             record_agent_control_result(&db, req.clone())?;
         }
-        let result = json!({
-            "requestId": req.request_id,
-            "success": req.success,
-            "message": req.message,
-            "targetNodeId": req.target_node_id,
-            "childNodeId": req.child_node_id,
-        });
-        self.events.emit("agent:control-result", &result);
+        let result = AgentControlResultDto {
+            request_id: req.request_id,
+            success: req.success,
+            message: req.message,
+            target_node_id: req.target_node_id,
+            child_node_id: req.child_node_id,
+        };
+        self.events
+            .emit("agent:control-result", &serde_json::to_value(&result)?);
         Ok(result)
     }
 
-    fn agent_control_audit(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
-        let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+    fn agent_control_audit(
+        &self,
+        request: AgentControlAuditRequest,
+    ) -> Result<Vec<AgentControlAuditDto>> {
+        let canvas_id = required(&request.canvas_id, "canvasId")?;
+        let limit = request.limit.unwrap_or(100);
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(list_agent_control_audit(
-            &db, canvas_id, limit,
-        )?)?)
+        list_agent_control_audit(&db, canvas_id, limit)
     }
 
-    fn prompt_input_writes(&self, payload: Value) -> Result<Value> {
-        let prompt = required_str(&payload, "prompt")?;
-        let adapter_id = if let (Some(canvas_id), Some(node_id)) = (
-            payload.get("canvasId").and_then(Value::as_str),
-            payload.get("nodeId").and_then(Value::as_str),
-        ) {
+    fn prompt_input_writes(
+        &self,
+        request: PromptInputWritesRequest,
+    ) -> Result<PromptInputWritesDto> {
+        let prompt = required(&request.prompt, "prompt")?;
+        let adapter_id = if let (Some(canvas_id), Some(node_id)) =
+            (request.canvas_id.as_deref(), request.node_id.as_deref())
+        {
             let db = self.lock_db()?;
             load_canvas_node_adapter_id(&db, canvas_id, node_id)?
         } else {
-            payload
-                .get("adapterId")
-                .and_then(Value::as_str)
+            request
+                .adapter_id
+                .as_deref()
                 .unwrap_or_default()
                 .to_string()
         };
@@ -2554,74 +2271,62 @@ impl Core {
         Ok(prompt_input_writes_payload(prompt, &strategy))
     }
 
-    fn session_prompt_send(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
-        let image_paths = serde_json::from_value::<Vec<String>>(
-            payload
-                .get("imagePaths")
-                .cloned()
-                .unwrap_or_else(|| json!([])),
-        )
-        .context("payload.imagePaths must be an array of paths")?;
-        let raw_prompt = payload
-            .get("prompt")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let history_text = payload
-            .get("historyText")
-            .and_then(Value::as_str)
-            .unwrap_or(raw_prompt);
+    fn session_prompt_send(
+        &self,
+        request: SessionPromptSendRequest,
+    ) -> Result<SessionPromptSendDto> {
+        let session_id = required(&request.session_id, "sessionId")?;
+        let image_paths = request.image_paths.clone().unwrap_or_default();
+        let raw_prompt = request.prompt.as_deref().unwrap_or_default();
+        let history_text = request.history_text.as_deref().unwrap_or(raw_prompt);
         if raw_prompt.trim().is_empty() && image_paths.is_empty() {
             bail!("prompt text or an image is required");
         }
-        let coordinated_prompt = self.coordinated_session_prompt(&payload, raw_prompt)?;
-        let prompt = if payload.get("canvasId").and_then(Value::as_str).is_some()
-            && payload.get("nodeId").and_then(Value::as_str).is_some()
-        {
-            let db = self.lock_db()?;
-            append_agent_control_instructions(
-                &coordinated_prompt,
-                &load_agent_autonomy_policy(&db)?,
-                payload.get("taskId").and_then(Value::as_str),
-            )
-        } else {
-            coordinated_prompt
-        };
+        let prompt = self.effective_session_prompt(
+            PromptTarget {
+                canvas_id: request.canvas_id.as_deref(),
+                node_id: request.node_id.as_deref(),
+                workspace_path: request.workspace_path.as_deref(),
+                task_id: request.task_id.as_deref(),
+            },
+            raw_prompt,
+        )?;
         let structured_protocol = self
             .lock_structured_sessions()?
             .get(session_id)
             .map(|session| session.protocol.clone());
         if let Some(protocol) = structured_protocol {
-            self.agent_structured_prompt(json!({
-                "sessionId": session_id,
-                "prompt": prompt,
-                "historyText": history_text,
-                "imagePaths": image_paths,
-                "provider": payload.get("provider"),
-                "model": payload.get("model"),
-                "thinking": payload.get("thinking"),
-                "approvalPolicy": payload.get("approvalPolicy"),
-                "sandbox": payload.get("sandbox")
-            }))?;
-            return Ok(json!({
-                "transport": "structured",
-                "strategy": protocol
-            }));
+            self.agent_structured_prompt(SessionPromptSendRequest {
+                session_id: session_id.to_string(),
+                prompt: Some(prompt),
+                history_text: Some(history_text.to_string()),
+                image_paths: Some(image_paths),
+                provider: request.provider.clone(),
+                model: request.model.clone(),
+                thinking: request.thinking.clone(),
+                approval_policy: request.approval_policy.clone(),
+                sandbox: request.sandbox.clone(),
+                ..SessionPromptSendRequest::default()
+            })?;
+            return Ok(SessionPromptSendDto {
+                transport: "structured",
+                strategy: protocol,
+            });
         }
 
         if !image_paths.is_empty() {
             bail!("PTY sessions do not support image input");
         }
 
-        let adapter_id = if let Some(adapter_id) = payload
-            .get("adapterId")
-            .and_then(Value::as_str)
+        let adapter_id = if let Some(adapter_id) = request
+            .adapter_id
+            .as_deref()
             .filter(|value| !value.trim().is_empty())
         {
             adapter_id.to_string()
-        } else if let Some(node_id) = payload
-            .get("nodeId")
-            .and_then(Value::as_str)
+        } else if let Some(node_id) = request
+            .node_id
+            .as_deref()
             .filter(|value| !value.trim().is_empty())
         {
             let db = self.lock_db()?;
@@ -2639,10 +2344,7 @@ impl Core {
         } else {
             bail!("payload.nodeId or payload.adapterId is required for PTY prompt delivery");
         };
-        let terminal_text = payload
-            .get("terminalText")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let terminal_text = request.terminal_text.as_deref().unwrap_or_default();
         if let Some(reason) = pty_input_blocked_reason(&adapter_id, terminal_text) {
             bail!(reason);
         }
@@ -2651,12 +2353,7 @@ impl Core {
             let db = self.lock_db()?;
             effective_prompt_injection_for_adapter(&db, &adapter_id)?
         };
-        let plan = prompt_input_writes_payload(&prompt, &strategy);
-        let writes = plan
-            .get("writes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let writes = prompt_input_writes_payload(&prompt, &strategy).writes;
         let writer = self
             .lock_pty_sessions()?
             .get(session_id)
@@ -2664,45 +2361,28 @@ impl Core {
             .ok_or_else(|| anyhow!("unknown session: {session_id}"))?;
         let mut writer = writer.lock().map_err(|error| anyhow!(error.to_string()))?;
         for write in writes {
-            let delay_ms = write
-                .get("delayBeforeMs")
-                .and_then(Value::as_u64)
-                .unwrap_or_default();
-            if delay_ms > 0 {
-                thread::sleep(Duration::from_millis(delay_ms));
+            if write.delay_before_ms > 0 {
+                thread::sleep(Duration::from_millis(write.delay_before_ms));
             }
-            writer.write_all(&payload_bytes(&write)?)?;
+            writer.write_all(write.data.as_bytes())?;
             writer.flush()?;
         }
-        Ok(json!({
-            "transport": "pty",
-            "strategy": strategy
-        }))
+        Ok(SessionPromptSendDto {
+            transport: "pty",
+            strategy,
+        })
     }
 
-    fn session_prompt_submit(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?.to_string();
-        let client_prompt_id = required_str(&payload, "clientPromptId")?.to_string();
-        let mode = payload
-            .get("mode")
-            .and_then(Value::as_str)
-            .unwrap_or("auto")
-            .to_string();
-        let image_paths = serde_json::from_value::<Vec<String>>(
-            payload
-                .get("imagePaths")
-                .cloned()
-                .unwrap_or_else(|| json!([])),
-        )
-        .context("payload.imagePaths must be an array of paths")?;
-        let raw_prompt = payload
-            .get("prompt")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let history_text = payload
-            .get("historyText")
-            .and_then(Value::as_str)
-            .unwrap_or(raw_prompt);
+    fn session_prompt_submit(
+        &self,
+        request: SessionPromptSubmitRequest,
+    ) -> Result<PromptDeliveryDto> {
+        let session_id = required(&request.session_id, "sessionId")?.to_string();
+        let client_prompt_id = required(&request.client_prompt_id, "clientPromptId")?.to_string();
+        let mode = request.mode.as_deref().unwrap_or("auto").to_string();
+        let image_paths = request.image_paths.clone().unwrap_or_default();
+        let raw_prompt = request.prompt.as_deref().unwrap_or_default();
+        let history_text = request.history_text.as_deref().unwrap_or(raw_prompt);
         if raw_prompt.trim().is_empty() && image_paths.is_empty() {
             bail!("prompt text or an image is required");
         }
@@ -2715,19 +2395,15 @@ impl Core {
             bail!("this agent protocol does not support steering an active turn");
         }
 
-        let coordinated_prompt = self.coordinated_session_prompt(&payload, raw_prompt)?;
-        let effective_prompt = if payload.get("canvasId").and_then(Value::as_str).is_some()
-            && payload.get("nodeId").and_then(Value::as_str).is_some()
-        {
-            let db = self.lock_db()?;
-            append_agent_control_instructions(
-                &coordinated_prompt,
-                &load_agent_autonomy_policy(&db)?,
-                payload.get("taskId").and_then(Value::as_str),
-            )
-        } else {
-            coordinated_prompt
-        };
+        let effective_prompt = self.effective_session_prompt(
+            PromptTarget {
+                canvas_id: request.canvas_id.as_deref(),
+                node_id: request.node_id.as_deref(),
+                workspace_path: request.workspace_path.as_deref(),
+                task_id: request.task_id.as_deref(),
+            },
+            raw_prompt,
+        )?;
         let req = SubmitPromptDeliveryRequest {
             client_prompt_id,
             session_id: session_id.clone(),
@@ -2735,29 +2411,28 @@ impl Core {
             payload: PromptDeliveryPayload {
                 prompt: effective_prompt,
                 history_text: history_text.to_string(),
-                standing_role_applied: payload
-                    .get("standingRoleApplied")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                standing_role_applied: request.standing_role_applied.unwrap_or(false),
                 image_paths,
-                provider: optional_agent_profile_value(&payload, "provider", 64)?,
-                model: optional_agent_profile_value(&payload, "model", 128)?,
-                thinking: optional_agent_profile_value(&payload, "thinking", 32)?,
+                provider: optional_agent_profile_value(
+                    request.provider.as_deref(),
+                    "provider",
+                    64,
+                )?,
+                model: optional_agent_profile_value(request.model.as_deref(), "model", 128)?,
+                thinking: optional_agent_profile_value(
+                    request.thinking.as_deref(),
+                    "thinking",
+                    32,
+                )?,
                 approval_policy: if session.intent == "ask" {
                     session.approval_policy.clone()
                 } else {
-                    payload
-                        .get("approvalPolicy")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
+                    request.approval_policy.as_deref().map(str::to_string)
                 },
                 sandbox: if session.intent == "ask" {
                     session.sandbox.clone()
                 } else {
-                    payload
-                        .get("sandbox")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
+                    request.sandbox.as_deref().map(str::to_string)
                 },
             },
         };
@@ -2767,34 +2442,36 @@ impl Core {
         };
         self.events.emit("agent:prompt-delivery", &json!(delivery));
         self.ensure_prompt_drainer(&session_id)?;
-        Ok(serde_json::to_value(delivery)?)
+        Ok(delivery)
     }
 
-    fn session_prompt_list(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
+    fn session_prompt_list(&self, request: SessionIdRequest) -> Result<Vec<PromptDeliveryDto>> {
+        let session_id = required(&request.session_id, "sessionId")?;
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(list_prompt_deliveries(
-            &db, session_id,
-        )?)?)
+        list_prompt_deliveries(&db, session_id)
     }
 
-    fn session_prompt_retry(&self, payload: Value) -> Result<Value> {
-        let delivery_id = required_str(&payload, "deliveryId")?;
+    fn session_prompt_retry(&self, request: PromptDeliveryIdRequest) -> Result<PromptDeliveryDto> {
+        let delivery_id = required(&request.delivery_id, "deliveryId")?;
         let delivery = {
             let db = self.lock_db()?;
             retry_prompt_delivery(&db, delivery_id)?
         };
         self.events.emit("agent:prompt-delivery", &json!(delivery));
         self.ensure_prompt_drainer(&delivery.session_id)?;
-        Ok(serde_json::to_value(delivery)?)
+        Ok(delivery)
     }
 
-    fn session_prompt_edit(&self, payload: Value) -> Result<Value> {
-        let delivery_id = required_str(&payload, "deliveryId")?;
-        let prompt_payload = if let Some(value) = payload.get("payload") {
-            serde_json::from_value::<PromptDeliveryPayload>(value.clone())?
+    fn session_prompt_edit(&self, request: SessionPromptEditRequest) -> Result<PromptDeliveryDto> {
+        let delivery_id = required(&request.delivery_id, "deliveryId")?;
+        let prompt_payload = if let Some(payload) = request.payload.clone() {
+            payload
         } else {
-            let session_id = required_str(&payload, "sessionId")?.to_string();
+            let session_id = required(
+                request.session_id.as_deref().unwrap_or_default(),
+                "sessionId",
+            )?
+            .to_string();
             let existing = {
                 let db = self.lock_db()?;
                 load_prompt_delivery(&db, delivery_id)?
@@ -2803,21 +2480,9 @@ impl Core {
             if existing.session_id != session_id {
                 bail!("prompt delivery belongs to a different session");
             }
-            let image_paths = serde_json::from_value::<Vec<String>>(
-                payload
-                    .get("imagePaths")
-                    .cloned()
-                    .unwrap_or_else(|| json!([])),
-            )
-            .context("payload.imagePaths must be an array of paths")?;
-            let raw_prompt = payload
-                .get("prompt")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let history_text = payload
-                .get("historyText")
-                .and_then(Value::as_str)
-                .unwrap_or(raw_prompt);
+            let image_paths = request.image_paths.clone().unwrap_or_default();
+            let raw_prompt = request.prompt.as_deref().unwrap_or_default();
+            let history_text = request.history_text.as_deref().unwrap_or(raw_prompt);
             if raw_prompt.trim().is_empty() && image_paths.is_empty() {
                 bail!("prompt text or an image is required");
             }
@@ -2826,19 +2491,15 @@ impl Core {
                 .get(&session_id)
                 .cloned()
                 .ok_or_else(|| anyhow!("unknown structured agent session: {session_id}"))?;
-            let coordinated_prompt = self.coordinated_session_prompt(&payload, raw_prompt)?;
-            let effective_prompt = if payload.get("canvasId").and_then(Value::as_str).is_some()
-                && payload.get("nodeId").and_then(Value::as_str).is_some()
-            {
-                let db = self.lock_db()?;
-                append_agent_control_instructions(
-                    &coordinated_prompt,
-                    &load_agent_autonomy_policy(&db)?,
-                    payload.get("taskId").and_then(Value::as_str),
-                )
-            } else {
-                coordinated_prompt
-            };
+            let effective_prompt = self.effective_session_prompt(
+                PromptTarget {
+                    canvas_id: request.canvas_id.as_deref(),
+                    node_id: request.node_id.as_deref(),
+                    workspace_path: request.workspace_path.as_deref(),
+                    task_id: request.task_id.as_deref(),
+                },
+                raw_prompt,
+            )?;
             let prior = existing.payload.unwrap_or(PromptDeliveryPayload {
                 prompt: String::new(),
                 history_text: String::new(),
@@ -2853,31 +2514,39 @@ impl Core {
             PromptDeliveryPayload {
                 prompt: effective_prompt,
                 history_text: history_text.to_string(),
-                standing_role_applied: payload
-                    .get("standingRoleApplied")
-                    .and_then(Value::as_bool)
+                standing_role_applied: request
+                    .standing_role_applied
                     .unwrap_or(prior.standing_role_applied),
                 image_paths,
-                provider: optional_agent_profile_value(&payload, "provider", 64)?
-                    .or(prior.provider),
-                model: optional_agent_profile_value(&payload, "model", 128)?.or(prior.model),
-                thinking: optional_agent_profile_value(&payload, "thinking", 32)?
-                    .or(prior.thinking),
+                provider: optional_agent_profile_value(
+                    request.provider.as_deref(),
+                    "provider",
+                    64,
+                )?
+                .or(prior.provider),
+                model: optional_agent_profile_value(request.model.as_deref(), "model", 128)?
+                    .or(prior.model),
+                thinking: optional_agent_profile_value(
+                    request.thinking.as_deref(),
+                    "thinking",
+                    32,
+                )?
+                .or(prior.thinking),
                 approval_policy: if session.intent == "ask" {
                     session.approval_policy.clone()
                 } else {
-                    payload
-                        .get("approvalPolicy")
-                        .and_then(Value::as_str)
+                    request
+                        .approval_policy
+                        .as_deref()
                         .map(str::to_string)
                         .or(prior.approval_policy)
                 },
                 sandbox: if session.intent == "ask" {
                     session.sandbox.clone()
                 } else {
-                    payload
-                        .get("sandbox")
-                        .and_then(Value::as_str)
+                    request
+                        .sandbox
+                        .as_deref()
                         .map(str::to_string)
                         .or(prior.sandbox)
                 },
@@ -2889,45 +2558,57 @@ impl Core {
         };
         self.events.emit("agent:prompt-delivery", &json!(delivery));
         self.ensure_prompt_drainer(&delivery.session_id)?;
-        Ok(serde_json::to_value(delivery)?)
+        Ok(delivery)
     }
 
-    fn session_prompt_cancel(&self, payload: Value) -> Result<Value> {
-        let delivery_id = required_str(&payload, "deliveryId")?;
+    fn session_prompt_cancel(&self, request: PromptDeliveryIdRequest) -> Result<PromptDeliveryDto> {
+        let delivery_id = required(&request.delivery_id, "deliveryId")?;
         let delivery = {
             let db = self.lock_db()?;
             cancel_prompt_delivery(&db, delivery_id)?
         };
         self.events.emit("agent:prompt-delivery", &json!(delivery));
-        Ok(serde_json::to_value(delivery)?)
+        Ok(delivery)
     }
 
-    fn project_lifecycle_inspect(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
-        let project_path = required_str(&payload, "projectPath")?;
+    fn project_lifecycle_inspect(
+        &self,
+        request: ProjectLifecycleRequest,
+    ) -> Result<LifecycleManifestDto> {
+        let project_id = required(&request.project_id, "projectId")?;
+        let project_path = required(&request.project_path, "projectPath")?;
         let db = self.lock_db()?;
         let (manifest, _) = read_lifecycle_manifest(&db, project_id, project_path)?;
-        Ok(serde_json::to_value(manifest)?)
+        Ok(manifest)
     }
 
-    fn project_lifecycle_trust(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
-        let project_path = required_str(&payload, "projectPath")?;
-        let expected_hash = required_str(&payload, "hash")?;
+    fn project_lifecycle_trust(
+        &self,
+        request: ProjectLifecycleTrustRequest,
+    ) -> Result<ProjectLifecycleTrustDto> {
+        let project_id = required(&request.project_id, "projectId")?;
+        let project_path = required(&request.project_path, "projectPath")?;
+        let expected_hash = required(&request.hash, "hash")?;
         let db = self.lock_db()?;
         let (manifest, _) = read_lifecycle_manifest(&db, project_id, project_path)?;
         trust_lifecycle_manifest(&db, project_id, expected_hash, &manifest)?;
-        Ok(json!({ "trusted": true, "hash": expected_hash }))
+        Ok(ProjectLifecycleTrustDto {
+            trusted: true,
+            hash: expected_hash.to_string(),
+        })
     }
 
-    fn project_lifecycle_start(&self, payload: Value) -> Result<Value> {
+    fn project_lifecycle_start(
+        &self,
+        request: ProjectLifecycleStartRequest,
+    ) -> Result<LifecycleRunDto> {
         let _start_guard = self
             .lifecycle_start_lock
             .lock()
             .map_err(|error| anyhow!(error.to_string()))?;
-        let project_id = required_str(&payload, "projectId")?.to_string();
-        let project_path = required_str(&payload, "projectPath")?.to_string();
-        let kind = required_str(&payload, "kind")?.to_string();
+        let project_id = required(&request.project_id, "projectId")?.to_string();
+        let project_path = required(&request.project_path, "projectPath")?.to_string();
+        let kind = required(&request.kind, "kind")?.to_string();
         if !matches!(kind.as_str(), "setup" | "preview") {
             bail!("lifecycle kind must be setup or preview");
         }
@@ -2943,7 +2624,7 @@ impl Core {
                         )
                 })
         } {
-            return Ok(serde_json::to_value(active)?);
+            return Ok(active);
         }
         let (manifest_dto, manifest) = {
             let db = self.lock_db()?;
@@ -3017,7 +2698,7 @@ impl Core {
                 params![
                     run_id,
                     project_id,
-                    payload.get("taskId").and_then(Value::as_str),
+                    request.task_id.as_deref(),
                     cwd.to_string_lossy().to_string(),
                     kind,
                     serde_json::to_string(&full_command)?,
@@ -3086,11 +2767,14 @@ impl Core {
                 .ok_or_else(|| anyhow!("lifecycle run was not persisted"))?
         };
         self.events.emit("lifecycle:state", &json!(run));
-        Ok(serde_json::to_value(run)?)
+        Ok(run)
     }
 
-    fn project_lifecycle_stop(&self, payload: Value) -> Result<Value> {
-        let run_id = required_str(&payload, "runId")?;
+    fn project_lifecycle_stop(
+        &self,
+        request: LifecycleRunIdRequest,
+    ) -> Result<ProjectLifecycleStopDto> {
+        let run_id = required(&request.run_id, "runId")?;
         let handle = self
             .lifecycle_processes
             .lock()
@@ -3111,22 +2795,26 @@ impl Core {
             .lock()
             .map_err(|error| anyhow!(error.to_string()))?;
         kill_structured_process(&mut child, &handle.process_tree)?;
-        Ok(json!({ "stopping": true }))
+        Ok(ProjectLifecycleStopDto { stopping: true })
     }
 
-    fn project_lifecycle_runs(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
-        let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+    fn project_lifecycle_runs(
+        &self,
+        request: ProjectLifecycleRunsRequest,
+    ) -> Result<Vec<LifecycleRunDto>> {
+        let project_id = required(&request.project_id, "projectId")?;
+        let limit = request.limit.unwrap_or(20);
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(load_lifecycle_runs(
-            &db, project_id, limit,
-        )?)?)
+        load_lifecycle_runs(&db, project_id, limit)
     }
 
-    fn project_lifecycle_current(&self, payload: Value) -> Result<Value> {
-        let project_id = required_str(&payload, "projectId")?;
-        let requested_id = payload.get("runId").and_then(Value::as_str);
-        let requested_kind = payload.get("kind").and_then(Value::as_str);
+    fn project_lifecycle_current(
+        &self,
+        request: ProjectLifecycleCurrentRequest,
+    ) -> Result<Option<LifecycleRunDto>> {
+        let project_id = required(&request.project_id, "projectId")?;
+        let requested_id = request.run_id.as_deref();
+        let requested_kind = request.kind.as_deref();
         let db = self.lock_db()?;
         let runs = load_active_lifecycle_runs(&db, project_id)?;
         let active = |run: &&LifecycleRunDto| {
@@ -3139,13 +2827,19 @@ impl Core {
             .and_then(|id| runs.iter().find(|run| run.id == id && active(run)))
             .or_else(|| runs.iter().find(active))
             .cloned();
-        Ok(serde_json::to_value(current)?)
+        Ok(current)
     }
 
-    fn project_lifecycle_logs(&self, payload: Value) -> Result<Value> {
-        let run_id = required_str(&payload, "runId")?;
+    fn project_lifecycle_logs(
+        &self,
+        request: LifecycleRunIdRequest,
+    ) -> Result<ProjectLifecycleLogsDto> {
+        let run_id = required(&request.run_id, "runId")?;
         let db = self.lock_db()?;
-        Ok(json!({ "runId": run_id, "text": load_lifecycle_logs(&db, run_id)? }))
+        Ok(ProjectLifecycleLogsDto {
+            run_id: run_id.to_string(),
+            text: load_lifecycle_logs(&db, run_id)?,
+        })
     }
 
     fn ensure_prompt_drainer(&self, session_id: &str) -> Result<()> {
@@ -3170,68 +2864,57 @@ impl Core {
         Ok(())
     }
 
-    fn coordinated_session_prompt(&self, payload: &Value, prompt: &str) -> Result<String> {
-        let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) else {
+    /// The prompt an agent receives: coordination context and agent-control
+    /// instructions are added when it belongs to a node on a canvas.
+    fn effective_session_prompt(&self, target: PromptTarget<'_>, prompt: &str) -> Result<String> {
+        let (Some(canvas_id), Some(node_id)) = (target.canvas_id, target.node_id) else {
             return Ok(prompt.to_string());
         };
-        let Some(node_id) = payload.get("nodeId").and_then(Value::as_str) else {
-            return Ok(prompt.to_string());
-        };
-        let workspace_path = payload
-            .get("workspacePath")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let task_id = payload.get("taskId").and_then(Value::as_str);
         let prepared = {
             let db = self.lock_db()?;
             let nodes = load_nodes(&db, canvas_id)?;
             prepare_coordination_prompt(
                 &nodes,
                 node_id,
-                workspace_path,
+                target.workspace_path.unwrap_or_default(),
                 prompt,
                 "Prompt delivered by wheeljack.",
-                task_id,
+                target.task_id,
             )?
         };
-        if let Some(request) = prepared
-            .get("ensureRequest")
-            .filter(|value| !value.is_null())
-        {
-            ensure_coordination_board(serde_json::from_value::<CoordinationBoardEnsureRequest>(
-                request.clone(),
-            )?)?;
+        if let Some(request) = prepared.ensure_request {
+            ensure_coordination_board(request)?;
         }
-        Ok(prepared
-            .get("prompt")
-            .and_then(Value::as_str)
-            .unwrap_or(prompt)
-            .to_string())
+        let db = self.lock_db()?;
+        Ok(append_agent_control_instructions(
+            &prepared.prompt,
+            &load_agent_autonomy_policy(&db)?,
+            target.task_id,
+        ))
     }
 
-    fn pty_input_blocked_reason(&self, payload: Value) -> Result<Value> {
-        let adapter_id = if let (Some(canvas_id), Some(node_id)) = (
-            payload.get("canvasId").and_then(Value::as_str),
-            payload.get("nodeId").and_then(Value::as_str),
-        ) {
+    fn pty_input_blocked_reason(
+        &self,
+        request: PtyInputBlockedRequest,
+    ) -> Result<PtyInputBlockedDto> {
+        let adapter_id = if let (Some(canvas_id), Some(node_id)) =
+            (request.canvas_id.as_deref(), request.node_id.as_deref())
+        {
             let db = self.lock_db()?;
             load_canvas_node_adapter_id(&db, canvas_id, node_id)?
         } else {
-            payload
-                .get("adapterId")
-                .and_then(Value::as_str)
+            request
+                .adapter_id
+                .as_deref()
                 .unwrap_or_default()
                 .to_string()
         };
-        let terminal_text = payload
-            .get("terminalText")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let terminal_text = request.terminal_text.as_deref().unwrap_or_default();
         let reason = pty_input_blocked_reason(&adapter_id, terminal_text);
-        Ok(json!({
-            "blocked": reason.is_some(),
-            "reason": reason
-        }))
+        Ok(PtyInputBlockedDto {
+            blocked: reason.is_some(),
+            reason,
+        })
     }
 
     fn canvas_get(&self, request: CanvasIdRequest) -> Result<CanvasDto> {
@@ -3248,6 +2931,10 @@ impl Core {
         }
         if node.canvas_id != canvas_id {
             bail!("canvas_upsert_node node.canvasId must match payload.canvasId");
+        }
+        if self.ops.closed_node(&node.id) {
+            // The shell was still saving a pane that has since been closed.
+            return Ok(node);
         }
 
         let db = self.lock_db()?;
@@ -3284,14 +2971,9 @@ impl Core {
         load_project_canvases(&db, &project_id)
     }
 
-    fn canvas_apply_patch(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
-        let patch = serde_json::from_value::<CanvasPatchDto>(
-            payload
-                .get("patch")
-                .cloned()
-                .ok_or_else(|| anyhow!("canvas_apply_patch payload.patch is required"))?,
-        )?;
+    fn canvas_apply_patch(&self, request: CanvasApplyPatchRequest) -> Result<CanvasDto> {
+        let canvas_id = required(&request.canvas_id, "canvasId")?;
+        let patch = request.patch;
         let mut db = self.lock_db()?;
         ensure_canvas_exists(
             &db,
@@ -3370,7 +3052,7 @@ impl Core {
             }
         }
         tx.commit()?;
-        Ok(serde_json::to_value(load_canvas(&db, canvas_id)?)?)
+        load_canvas(&db, canvas_id)
     }
 
     fn canvas_create_project(&self, request: CanvasCreateRequest) -> Result<CanvasDto> {
@@ -3590,13 +3272,9 @@ impl Core {
         Ok(())
     }
 
-    fn canvas_reorder_project(&self, payload: Value) -> Result<Value> {
-        let canvas_id = required_str(&payload, "canvasId")?;
-        let direction = payload
-            .get("direction")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            .signum();
+    fn canvas_reorder_project(&self, request: CanvasReorderRequest) -> Result<CanvasReorderDto> {
+        let canvas_id = required(&request.canvas_id, "canvasId")?;
+        let direction = request.direction.signum();
         if direction == 0 {
             bail!("payload.direction must be -1 or 1");
         }
@@ -3641,45 +3319,42 @@ impl Core {
         }
         tx.commit()?;
 
-        Ok(json!({
-            "moved": true,
-            "canvasId": canvas_id,
-            "gridX": target_grid_x,
-            "gridY": 0,
-            "swappedCanvasId": swapped.map(|item| item.id),
-            "canvases": load_project_canvases(&db, &active_canvas.project_id)?
-        }))
+        Ok(CanvasReorderDto {
+            moved: true,
+            canvas_id: canvas_id.to_string(),
+            grid_x: target_grid_x,
+            grid_y: 0,
+            swapped_canvas_id: swapped.map(|item| item.id),
+            canvases: load_project_canvases(&db, &active_canvas.project_id)?,
+        })
     }
 
-    fn canvas_arrange_grid(&self, payload: Value) -> Result<Value> {
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+    fn canvas_arrange_grid(&self, request: NodesRequest) -> Result<NodesDto> {
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let mut db = self.lock_db()?;
             let mut canvas = load_canvas(&db, canvas_id)?;
             arrange_nodes_in_grid(&mut canvas.nodes);
             let tx = db.transaction()?;
             sync_canvas_nodes(&tx, canvas_id, canvas.nodes.clone())?;
             tx.commit()?;
-            return Ok(json!({ "nodes": canvas.nodes }));
+            return Ok(NodesDto {
+                nodes: canvas.nodes,
+            });
         }
 
-        let nodes = payload
-            .get("nodes")
-            .cloned()
+        let mut nodes = request
+            .nodes
             .ok_or_else(|| anyhow!("payload.canvasId or payload.nodes is required"))?;
-        let mut nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
         arrange_nodes_in_grid(&mut nodes);
-        Ok(json!({ "nodes": nodes }))
+        Ok(NodesDto { nodes })
     }
 
-    fn canvas_delete_node(&self, payload: Value) -> Result<Value> {
-        let node_id = required_str(&payload, "nodeId")?;
-        let selected_node_ids = payload_string_array(&payload, "selectedNodeIds");
-        let focused_node_id = payload
-            .get("focusedNodeId")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+    fn canvas_delete_node(&self, request: CanvasDeleteNodeRequest) -> Result<CanvasDeleteNodeDto> {
+        let node_id = required(&request.node_id, "nodeId")?;
+        let selected_node_ids = request.selected_node_ids.clone().unwrap_or_default();
+        let focused_node_id = request.focused_node_id.as_deref().map(str::to_string);
 
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let mut db = self.lock_db()?;
             let canvas = load_canvas(&db, canvas_id)?;
             let mut nodes = canvas.nodes;
@@ -3704,22 +3379,19 @@ impl Core {
                 )?;
                 tx.commit()?;
             }
-            return Ok(json!({
-                "removedNode": result.removed_node,
-                "nodes": nodes,
-                "edges": edges,
-                "selectedNodeIds": result.selected_node_ids,
-                "focusedNodeId": result.focused_node_id,
-            }));
+            return Ok(CanvasDeleteNodeDto {
+                removed_node: result.removed_node,
+                nodes,
+                edges,
+                selected_node_ids: result.selected_node_ids,
+                focused_node_id: result.focused_node_id,
+            });
         }
 
-        let nodes = payload
-            .get("nodes")
-            .cloned()
+        let mut nodes = request
+            .nodes
             .ok_or_else(|| anyhow!("payload.canvasId or payload.nodes is required"))?;
-        let edges = payload.get("edges").cloned().unwrap_or_else(|| json!([]));
-        let mut nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
-        let mut edges = serde_json::from_value::<Vec<CanvasEdgeDto>>(edges)?;
+        let mut edges = request.edges.unwrap_or_default();
         let result = delete_node_by_id(
             &mut nodes,
             &mut edges,
@@ -3727,19 +3399,22 @@ impl Core {
             focused_node_id,
             node_id,
         );
-        Ok(json!({
-            "removedNode": result.removed_node,
-            "nodes": nodes,
-            "edges": edges,
-            "selectedNodeIds": result.selected_node_ids,
-            "focusedNodeId": result.focused_node_id,
-        }))
+        Ok(CanvasDeleteNodeDto {
+            removed_node: result.removed_node,
+            nodes,
+            edges,
+            selected_node_ids: result.selected_node_ids,
+            focused_node_id: result.focused_node_id,
+        })
     }
 
-    fn canvas_delete_selected(&self, payload: Value) -> Result<Value> {
-        let mut selected_node_ids = payload_string_array(&payload, "selectedNodeIds");
+    fn canvas_delete_selected(
+        &self,
+        request: CanvasDeleteSelectedRequest,
+    ) -> Result<DeleteSelectedNodesResult> {
+        let mut selected_node_ids = request.selected_node_ids.clone().unwrap_or_default();
 
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let mut db = self.lock_db()?;
             let canvas = load_canvas(&db, canvas_id)?;
             if selected_node_ids.is_empty() {
@@ -3758,44 +3433,29 @@ impl Core {
                 update_canvas_focus_selection(&tx, canvas_id, Vec::new(), None, &now())?;
                 tx.commit()?;
             }
-            return Ok(serde_json::to_value(result)?);
+            return Ok(result);
         }
 
-        let nodes = payload
-            .get("nodes")
-            .cloned()
+        let nodes = request
+            .nodes
             .ok_or_else(|| anyhow!("payload.canvasId or payload.nodes is required"))?;
-        let edges = payload.get("edges").cloned().unwrap_or_else(|| json!([]));
-        let nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
-        let edges = serde_json::from_value::<Vec<CanvasEdgeDto>>(edges)?;
-        let focused_node_id = payload
-            .get("focusedNodeId")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        Ok(serde_json::to_value(delete_selected_nodes(
+        let edges = request.edges.unwrap_or_default();
+        let focused_node_id = request.focused_node_id.as_deref().map(str::to_string);
+        Ok(delete_selected_nodes(
             nodes,
             edges,
             &selected_node_ids,
             focused_node_id,
-        ))?)
+        ))
     }
 
-    fn canvas_select_node(&self, payload: Value) -> Result<Value> {
-        let node_id = payload
-            .get("nodeId")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let additive = payload
-            .get("additive")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mut selected_node_ids = payload_string_array(&payload, "selectedNodeIds");
-        let mut focused_node_id = payload
-            .get("focusedNodeId")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+    fn canvas_select_node(&self, request: CanvasSelectNodeRequest) -> Result<CanvasSelectionDto> {
+        let node_id = request.node_id.as_deref().unwrap_or_default();
+        let additive = request.additive.unwrap_or(false);
+        let mut selected_node_ids = request.selected_node_ids.clone().unwrap_or_default();
+        let mut focused_node_id = request.focused_node_id.as_deref().map(str::to_string);
 
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let db = self.lock_db()?;
             let canvas = load_canvas(&db, canvas_id)?;
             selected_node_ids = canvas.selected_node_ids;
@@ -3809,14 +3469,14 @@ impl Core {
             additive,
         );
         let Some(change) = change else {
-            return Ok(json!({
-                "changed": false,
-                "selectedNodeIds": selected_node_ids,
-                "focusedNodeId": focused_node_id,
-            }));
+            return Ok(CanvasSelectionDto {
+                changed: false,
+                selected_node_ids,
+                focused_node_id,
+            });
         };
 
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let mut db = self.lock_db()?;
             let tx = db.transaction()?;
             update_canvas_focus_selection(
@@ -3829,17 +3489,17 @@ impl Core {
             tx.commit()?;
         }
 
-        Ok(json!({
-            "changed": true,
-            "selectedNodeIds": change.selected_node_ids,
-            "focusedNodeId": change.focused_node_id,
-        }))
+        Ok(CanvasSelectionDto {
+            changed: true,
+            selected_node_ids: change.selected_node_ids,
+            focused_node_id: change.focused_node_id,
+        })
     }
 
-    fn canvas_swap_nodes(&self, payload: Value) -> Result<Value> {
-        let source_node_id = required_str(&payload, "sourceNodeId")?;
-        let target_node_id = required_str(&payload, "targetNodeId")?;
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+    fn canvas_swap_nodes(&self, request: CanvasSwapNodesRequest) -> Result<CanvasSwapNodesDto> {
+        let source_node_id = required(&request.source_node_id, "sourceNodeId")?;
+        let target_node_id = required(&request.target_node_id, "targetNodeId")?;
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let mut db = self.lock_db()?;
             let mut canvas = load_canvas(&db, canvas_id)?;
             let swapped = swap_nodes_by_order(&mut canvas.nodes, source_node_id, target_node_id);
@@ -3848,21 +3508,25 @@ impl Core {
                 sync_canvas_nodes(&tx, canvas_id, canvas.nodes.clone())?;
                 tx.commit()?;
             }
-            return Ok(json!({ "nodes": canvas.nodes, "swapped": swapped }));
+            return Ok(CanvasSwapNodesDto {
+                nodes: canvas.nodes,
+                swapped,
+            });
         }
 
-        let nodes = payload
-            .get("nodes")
-            .cloned()
+        let mut nodes = request
+            .nodes
             .ok_or_else(|| anyhow!("payload.canvasId or payload.nodes is required"))?;
-        let mut nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
         let swapped = swap_nodes_by_order(&mut nodes, source_node_id, target_node_id);
-        Ok(json!({ "nodes": nodes, "swapped": swapped }))
+        Ok(CanvasSwapNodesDto { nodes, swapped })
     }
 
-    fn canvas_duplicate_node(&self, payload: Value) -> Result<Value> {
-        let node_id = required_str(&payload, "nodeId")?;
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+    fn canvas_duplicate_node(
+        &self,
+        request: CanvasDuplicateNodeRequest,
+    ) -> Result<CanvasDuplicateNodeDto> {
+        let node_id = required(&request.node_id, "nodeId")?;
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let mut db = self.lock_db()?;
             let mut canvas = load_canvas(&db, canvas_id)?;
             let used_agent_titles = load_project_canvases(&db, &canvas.project_id)?
@@ -3892,19 +3556,17 @@ impl Core {
                 .as_ref()
                 .map(|node| vec![node.id.clone()])
                 .unwrap_or_default();
-            return Ok(json!({
-                "nodes": canvas.nodes,
-                "duplicate": duplicate,
-                "focusedNodeId": focused_node_id,
-                "selectedNodeIds": selected_node_ids,
-            }));
+            return Ok(CanvasDuplicateNodeDto {
+                nodes: canvas.nodes,
+                duplicate,
+                focused_node_id,
+                selected_node_ids,
+            });
         }
 
-        let nodes = payload
-            .get("nodes")
-            .cloned()
+        let mut nodes = request
+            .nodes
             .ok_or_else(|| anyhow!("payload.canvasId or payload.nodes is required"))?;
-        let mut nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
         let used_agent_titles = agent_callsign_titles_for_nodes(&nodes);
         let duplicate = duplicate_node_in_nodes(&mut nodes, node_id, &used_agent_titles);
         let focused_node_id = duplicate.as_ref().map(|node| node.id.clone());
@@ -3912,75 +3574,67 @@ impl Core {
             .as_ref()
             .map(|node| vec![node.id.clone()])
             .unwrap_or_default();
-        Ok(json!({
-            "nodes": nodes,
-            "duplicate": duplicate,
-            "focusedNodeId": focused_node_id,
-            "selectedNodeIds": selected_node_ids,
-        }))
+        Ok(CanvasDuplicateNodeDto {
+            nodes,
+            duplicate,
+            focused_node_id,
+            selected_node_ids,
+        })
     }
 
-    fn callsign_panel_input_resolve(&self, payload: Value) -> Result<Value> {
-        let transcript = required_str(&payload, "transcript")?;
-        if payload.get("nodes").is_some() {
-            let canvas_id = payload
-                .get("canvasId")
-                .and_then(Value::as_str)
-                .unwrap_or("canvas_main");
-            let nodes = payload
-                .get("nodes")
-                .cloned()
+    fn callsign_panel_input_resolve(
+        &self,
+        request: CallsignPanelInputRequest,
+    ) -> Result<Option<CallsignPanelInputTarget>> {
+        let transcript = required(&request.transcript, "transcript")?;
+        if request.nodes.is_some() {
+            let canvas_id = request.canvas_id.as_deref().unwrap_or("canvas_main");
+
+            let nodes = request
+                .nodes
                 .ok_or_else(|| anyhow!("payload.nodes is required"))?;
-            let nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
-            let workspaces = payload
-                .get("workspaces")
-                .cloned()
-                .unwrap_or_else(|| json!([]));
-            let workspaces = serde_json::from_value::<Vec<CanvasDto>>(workspaces)?;
-            return Ok(json!(resolve_callsign_panel_input_target(
+
+            let workspaces = request.workspaces.unwrap_or_default();
+            return Ok(resolve_callsign_panel_input_target(
                 transcript,
                 canvas_id,
                 &nodes,
-                &workspaces
-            )));
+                &workspaces,
+            ));
         }
 
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let db = self.lock_db()?;
             let active_canvas = load_canvas(&db, canvas_id)?;
             let canvases = load_project_canvases(&db, &active_canvas.project_id)?;
-            return Ok(json!(resolve_callsign_panel_input_target(
+            return Ok(resolve_callsign_panel_input_target(
                 transcript,
                 canvas_id,
                 &active_canvas.nodes,
-                &canvases
-            )));
+                &canvases,
+            ));
         }
 
         bail!("payload.canvasId or payload.nodes is required")
     }
 
-    fn callsign_panel_input_route(&self, payload: Value) -> Result<Value> {
-        let transcript = required_str(&payload, "transcript")?;
-        if payload.get("nodes").is_some() {
-            let canvas_id = payload
-                .get("canvasId")
-                .and_then(Value::as_str)
-                .unwrap_or("canvas_main");
-            let nodes = payload
-                .get("nodes")
-                .cloned()
+    fn callsign_panel_input_route(
+        &self,
+        request: CallsignPanelInputRequest,
+    ) -> Result<Option<CallsignPanelInputRouteDto>> {
+        let transcript = required(&request.transcript, "transcript")?;
+        if request.nodes.is_some() {
+            let canvas_id = request.canvas_id.as_deref().unwrap_or("canvas_main");
+
+            let mut nodes = request
+                .nodes
                 .ok_or_else(|| anyhow!("payload.nodes is required"))?;
-            let mut nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
-            let workspaces = payload
-                .get("workspaces")
-                .cloned()
-                .unwrap_or_else(|| json!([]));
-            let mut workspaces = serde_json::from_value::<Vec<CanvasDto>>(workspaces)?;
+
+            let mut workspaces = request.workspaces.unwrap_or_default();
             let Some(target) =
                 resolve_callsign_panel_input_target(transcript, canvas_id, &nodes, &workspaces)
             else {
-                return Ok(Value::Null);
+                return Ok(None);
             };
             let pending_prompt_id = id("pending_prompt");
             let routed_node = if target.is_active_workspace {
@@ -4003,16 +3657,16 @@ impl Core {
                         )
                     })
             };
-            return Ok(callsign_panel_input_route_payload(
+            return Ok(Some(callsign_panel_input_route_payload(
                 target,
                 pending_prompt_id,
                 routed_node,
                 Some(nodes),
                 Some(workspaces),
-            ));
+            )));
         }
 
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let mut db = self.lock_db()?;
             let active_canvas = load_canvas(&db, canvas_id)?;
             let canvases = load_project_canvases(&db, &active_canvas.project_id)?;
@@ -4022,7 +3676,7 @@ impl Core {
                 &active_canvas.nodes,
                 &canvases,
             ) else {
-                return Ok(Value::Null);
+                return Ok(None);
             };
             let pending_prompt_id = id("pending_prompt");
             let mut target_canvas = if target.workspace_id == active_canvas.id {
@@ -4048,13 +3702,13 @@ impl Core {
                 )?;
                 tx.commit()?;
             }
-            return Ok(callsign_panel_input_route_payload(
+            return Ok(Some(callsign_panel_input_route_payload(
                 target,
                 pending_prompt_id,
                 routed_node,
                 Some(target_canvas.nodes),
                 None,
-            ));
+            )));
         }
 
         bail!("payload.canvasId or payload.nodes is required")
@@ -4081,20 +3735,22 @@ impl Core {
             .into_iter()
             .filter(|session_id| live_session_ids.contains(session_id))
         {
-            self.agent_structured_kill(json!({
-                "sessionId": session_id,
-                "terminationReason": "canceled",
-            }))?;
+            self.agent_structured_kill(SessionKillRequest {
+                session_id,
+                termination_reason: Some(StructuredTerminationReason::Canceled),
+            })?;
         }
         Ok(())
     }
 
-    fn agent_structured_spawn(&self, payload: Value) -> Result<Value> {
+    fn agent_structured_spawn(
+        &self,
+        request: Req<StructuredAgentSpawnRequest>,
+    ) -> Result<SessionDto> {
         let _adapter_update_guard = self.adapter_updates.try_lock().map_err(|_| {
             anyhow!("coding-agent updates are in progress; retry after they finish")
         })?;
-        let req =
-            serde_json::from_value::<StructuredAgentSpawnRequest>(unwrap_payload(payload, "req"))?;
+        let req = request.req;
         validate_session_intent(&req)?;
         validate_agent_profile_values(
             req.provider.as_deref(),
@@ -4263,7 +3919,7 @@ impl Core {
             process_tree.clone(),
             self.structured_agent_sessions.clone(),
         );
-        let start_result = (|| -> Result<Value> {
+        let start_result = (|| -> Result<SessionDto> {
             if resume_session_id.is_some() {
                 self.retire_structured_node_sessions_for_resume(&req.node_id)?;
             }
@@ -4529,7 +4185,7 @@ impl Core {
             }
             rollback.disarm();
 
-            Ok(serde_json::to_value(SessionDto {
+            Ok(SessionDto {
                 id: session_id.clone(),
                 node_id: req.node_id,
                 node_title: req.node_title,
@@ -4542,17 +4198,14 @@ impl Core {
                 driver: Some(protocol.driver_id().to_string()),
                 capabilities: Some(protocol.capabilities()),
                 runtime_instance_id: Some(session_id.clone()),
-            })?)
+            })
         })();
-        match start_result {
-            Ok(value) => Ok(value),
-            Err(error) => Err(rollback.failed_start(error)),
-        }
+        start_result.map_err(|error| rollback.failed_start(error))
     }
 
-    fn agent_models_list(&self, payload: Value) -> Result<Value> {
-        let adapter_id = required_str(&payload, "adapterId")?;
-        let cwd = payload.get("cwd").and_then(Value::as_str);
+    fn agent_models_list(&self, request: AgentModelsRequest) -> Result<AgentModelCatalogDto> {
+        let adapter_id = required(&request.adapter_id, "adapterId")?;
+        let cwd = request.cwd.as_deref();
         let launch = {
             let db = self.lock_db()?;
             resolve_structured_adapter_launch(&db, adapter_id)?
@@ -4564,33 +4217,22 @@ impl Core {
         discover_adapter_models(adapter_id, &executable, cwd)
     }
 
-    fn agent_structured_prompt(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
-        let image_paths = serde_json::from_value::<Vec<String>>(
-            payload
-                .get("imagePaths")
-                .cloned()
-                .unwrap_or_else(|| json!([])),
-        )
-        .context("payload.imagePaths must be an array of paths")?;
-        let prompt_text = payload
-            .get("prompt")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let history_text = payload
-            .get("historyText")
-            .and_then(Value::as_str)
-            .unwrap_or(prompt_text);
+    fn agent_structured_prompt(&self, request: SessionPromptSendRequest) -> Result<()> {
+        let session_id = required(&request.session_id, "sessionId")?;
+        let image_paths = request.image_paths.clone().unwrap_or_default();
+        let prompt_text = request.prompt.as_deref().unwrap_or_default();
+        let history_text = request.history_text.as_deref().unwrap_or(prompt_text);
         let session = self
             .lock_structured_sessions()?
             .get(session_id)
             .cloned()
             .ok_or_else(|| anyhow!("unknown structured agent session: {session_id}"))?;
-        let provider =
-            optional_agent_profile_value(&payload, "provider", 64)?.or(session.provider.clone());
-        let model = optional_agent_profile_value(&payload, "model", 128)?.or(session.model.clone());
-        let thinking =
-            optional_agent_profile_value(&payload, "thinking", 32)?.or(session.thinking.clone());
+        let provider = optional_agent_profile_value(request.provider.as_deref(), "provider", 64)?
+            .or(session.provider.clone());
+        let model = optional_agent_profile_value(request.model.as_deref(), "model", 128)?
+            .or(session.model.clone());
+        let thinking = optional_agent_profile_value(request.thinking.as_deref(), "thinking", 32)?
+            .or(session.thinking.clone());
         let prompt = structured_prompt_from_paths(
             prompt_text,
             &image_paths,
@@ -4625,7 +4267,7 @@ impl Core {
                 "agent-input",
                 &history_line,
             );
-            return Ok(Value::Null);
+            return Ok(());
         }
         let rpc_state = session
             .rpc_state
@@ -4649,18 +4291,18 @@ impl Core {
                 approval_policy: if session.intent == "ask" {
                     session.approval_policy.clone()
                 } else {
-                    payload
-                        .get("approvalPolicy")
-                        .and_then(Value::as_str)
+                    request
+                        .approval_policy
+                        .as_deref()
                         .map(str::to_string)
                         .or(session.approval_policy.clone())
                 },
                 sandbox: if session.intent == "ask" {
                     session.sandbox.clone()
                 } else {
-                    payload
-                        .get("sandbox")
-                        .and_then(Value::as_str)
+                    request
+                        .sandbox
+                        .as_deref()
                         .map(str::to_string)
                         .or(session.sandbox.clone())
                 },
@@ -4675,20 +4317,14 @@ impl Core {
             "agent-input",
             &history_line,
         );
-        Ok(Value::Null)
+        Ok(())
     }
 
-    fn agent_structured_respond(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
-        let response = payload
-            .get("response")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let approved = payload
-            .get("approved")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let interaction_id = payload.get("interactionId").and_then(Value::as_str);
+    fn agent_structured_respond(&self, request: AgentRespondRequest) -> Result<()> {
+        let session_id = required(&request.session_id, "sessionId")?;
+        let response = request.response.as_deref().unwrap_or_default();
+        let approved = request.approved.unwrap_or(false);
+        let interaction_id = request.interaction_id.as_deref();
         let session = self
             .lock_structured_sessions()?
             .get(session_id)
@@ -4726,9 +4362,9 @@ impl Core {
                 approved,
             )?;
         }
-        let interaction_state = payload
-            .get("interactionState")
-            .and_then(Value::as_str)
+        let interaction_state = request
+            .interaction_state
+            .as_deref()
             .filter(|value| matches!(*value, "approved" | "denied" | "answered" | "canceled"))
             .unwrap_or(if approved { "approved" } else { "denied" });
         let history_line =
@@ -4742,11 +4378,11 @@ impl Core {
             "agent-input",
             &history_line,
         );
-        Ok(Value::Null)
+        Ok(())
     }
 
-    fn agent_structured_cancel(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
+    fn agent_structured_cancel(&self, request: AgentCancelRequest) -> Result<AgentCancelDto> {
+        let session_id = required(&request.session_id, "sessionId")?;
         let session = self
             .lock_structured_sessions()?
             .get(session_id)
@@ -4785,7 +4421,7 @@ impl Core {
                 sandbox: session.sandbox.clone(),
             })?;
         }
-        if let Some(interaction_id) = payload.get("interactionId").and_then(Value::as_str) {
+        if let Some(interaction_id) = request.interaction_id.as_deref() {
             let history_line =
                 structured_interaction_history_line(Some(interaction_id), "canceled", "Canceled")?;
             let history_seq = session.seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4798,19 +4434,15 @@ impl Core {
                 &history_line,
             );
         }
-        Ok(json!({ "accepted": true }))
+        Ok(AgentCancelDto { accepted: true })
     }
 
-    fn agent_structured_kill(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
-        let termination_reason = payload
-            .get("terminationReason")
-            .and_then(Value::as_str)
-            .map(StructuredTerminationReason::parse)
-            .transpose()?;
+    fn agent_structured_kill(&self, request: SessionKillRequest) -> Result<()> {
+        let session_id = required(&request.session_id, "sessionId")?;
+        let termination_reason = request.termination_reason;
         let session = self.lock_structured_sessions()?.get(session_id).cloned();
         let Some(session) = session else {
-            return Ok(Value::Null);
+            return Ok(());
         };
         let incomplete_turn = session
             .rpc_state
@@ -4842,52 +4474,55 @@ impl Core {
                 Some(termination_reason),
             )?;
         }
-        Ok(Value::Null)
+        Ok(())
     }
 
-    fn agent_protocol_parse(&self, payload: Value) -> Result<Value> {
-        let req =
-            serde_json::from_value::<AgentProtocolParseRequest>(unwrap_payload(payload, "req"))?;
+    fn agent_protocol_parse(
+        &self,
+        request: Req<AgentProtocolParseRequest>,
+    ) -> Result<AgentProtocolParseDto> {
+        let req = request.req;
         let events = parse_agent_protocol_request(&req)?;
         let (messages, controls) = reduce_agent_stream_events(&events, &req);
         let active = has_active_agent_turn(&events);
-        Ok(json!({
-            "events": events,
-            "messages": messages,
-            "controls": controls,
-            "active": active
-        }))
+        Ok(AgentProtocolParseDto {
+            events,
+            messages,
+            controls,
+            active,
+        })
     }
 
-    fn bento_layout(&self, payload: Value) -> Result<Value> {
-        let req = serde_json::from_value::<BentoLayoutRequest>(unwrap_payload(payload, "req"))?;
-        Ok(serde_json::to_value(build_bento_layout(req))?)
+    fn bento_layout(&self, request: Req<BentoLayoutRequest>) -> Result<BentoLayoutResponse> {
+        let req = request.req;
+        Ok(build_bento_layout(req))
     }
 
-    fn session_kill(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
+    fn session_kill(&self, request: SessionKillRequest) -> Result<()> {
+        let session_id = required(&request.session_id, "sessionId")?;
         {
             let mut sessions = self.lock_pty_sessions()?;
             if let Some(session) = sessions.get_mut(session_id) {
                 kill_pty_session(session)?;
                 sessions.remove(session_id);
-                return Ok(Value::Null);
+                return Ok(());
             }
         }
-        self.agent_structured_kill(payload)
+        self.agent_structured_kill(request)
     }
 
-    fn pty_spawn(&self, payload: Value) -> Result<Value> {
+    fn pty_spawn(&self, request: Req<SpawnSessionRequest>) -> Result<SessionDto> {
         let _adapter_update_guard = self.adapter_updates.try_lock().map_err(|_| {
             anyhow!("coding-agent updates are in progress; retry after they finish")
         })?;
-        let request =
-            serde_json::from_value::<SpawnSessionRequest>(unwrap_payload(payload, "req"))?;
-        self.spawn_pty(request, true)
+        self.spawn_pty(request.req, true)
     }
 
-    fn agent_structured_terminal_attach(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
+    fn agent_structured_terminal_attach(
+        &self,
+        request: TerminalAttachRequest,
+    ) -> Result<SessionDto> {
+        let session_id = required(&request.session_id, "sessionId")?;
         let session = self
             .lock_structured_sessions()?
             .get(session_id)
@@ -4923,24 +4558,14 @@ impl Core {
                     opencode_session_id,
                 ],
                 cwd: Some(session.cwd),
-                rows: payload
-                    .get("rows")
-                    .and_then(Value::as_u64)
-                    .map(u16::try_from)
-                    .transpose()
-                    .context("terminal rows are too large")?,
-                cols: payload
-                    .get("cols")
-                    .and_then(Value::as_u64)
-                    .map(u16::try_from)
-                    .transpose()
-                    .context("terminal columns are too large")?,
+                rows: request.rows,
+                cols: request.cols,
             },
             false,
         )
     }
 
-    fn spawn_pty(&self, request: SpawnSessionRequest, persist: bool) -> Result<Value> {
+    fn spawn_pty(&self, request: SpawnSessionRequest, persist: bool) -> Result<SessionDto> {
         let rows = request.rows.unwrap_or(24).max(1);
         let cols = request.cols.unwrap_or(80).max(1);
         let ResolvedPtyCommand {
@@ -5065,7 +4690,7 @@ impl Core {
             persist,
         ));
 
-        Ok(serde_json::to_value(SessionDto {
+        Ok(SessionDto {
             id: session_id,
             node_id,
             node_title: request.node_title,
@@ -5078,15 +4703,12 @@ impl Core {
             driver: None,
             capabilities: None,
             runtime_instance_id: None,
-        })?)
+        })
     }
 
-    fn pty_write(&self, payload: Value) -> Result<Value> {
-        let session_id = payload
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("pty_write payload.sessionId is required"))?;
-        let data = payload_bytes(&payload)?;
+    fn pty_write(&self, request: PtyWriteRequest) -> Result<()> {
+        let session_id = request.session_id.as_str();
+        let data = pty_write_bytes(&request)?;
         let writer = self
             .lock_pty_sessions()?
             .get(session_id)
@@ -5095,27 +4717,16 @@ impl Core {
         let mut writer = writer.lock().map_err(|error| anyhow!(error.to_string()))?;
         writer.write_all(&data)?;
         writer.flush()?;
-        Ok(Value::Null)
+        Ok(())
     }
 
-    fn pty_resize(&self, payload: Value) -> Result<Value> {
-        let session_id = payload
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("pty_resize payload.sessionId is required"))?;
-        let cols = payload
-            .get("cols")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("pty_resize payload.cols is required"))?
-            as u16;
-        let rows = payload
-            .get("rows")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("pty_resize payload.rows is required"))?
-            as u16;
+    fn pty_resize(&self, request: PtyResizeRequest) -> Result<()> {
+        let session_id = request.session_id.as_str();
+        let cols = request.cols;
+        let rows = request.rows;
         let sessions = self.lock_pty_sessions()?;
         let Some(session) = sessions.get(session_id) else {
-            return Ok(Value::Null);
+            return Ok(());
         };
         session.master.resize(PtySize {
             rows,
@@ -5126,7 +4737,7 @@ impl Core {
         let mut terminal = lock_terminal_model(&session.terminal);
         terminal.resize(rows, cols);
         emit_terminal_frame(&*self.events, terminal.snapshot_and_reset_damage());
-        Ok(Value::Null)
+        Ok(())
     }
 
     fn terminal_viewport(&self, request: TerminalViewportRequest) -> Result<TerminalFrame> {
@@ -5152,18 +4763,15 @@ impl Core {
         Ok(result)
     }
 
-    fn pty_kill(&self, payload: Value) -> Result<Value> {
-        let session_id = payload
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("pty_kill payload.sessionId is required"))?;
+    fn pty_kill(&self, request: SessionIdRequest) -> Result<()> {
+        let session_id = request.session_id.as_str();
         let mut sessions = self.lock_pty_sessions()?;
         let Some(session) = sessions.get_mut(session_id) else {
             bail!("unknown session: {session_id}");
         };
         kill_pty_session(session)?;
         sessions.remove(session_id);
-        Ok(Value::Null)
+        Ok(())
     }
 
     fn session_list(&self, request: SessionListRequest) -> Result<Vec<SessionHistoryItemDto>> {
@@ -5172,18 +4780,16 @@ impl Core {
         load_session_history(&db, limit)
     }
 
-    fn session_statuses(&self, payload: Value) -> Result<Value> {
-        let session_ids = serde_json::from_value::<Vec<String>>(
-            payload
-                .get("sessionIds")
-                .cloned()
-                .ok_or_else(|| anyhow!("payload.sessionIds is required"))?,
-        )?;
+    fn session_statuses(
+        &self,
+        request: SessionStatusesRequest,
+    ) -> Result<BTreeMap<String, SessionStatusDto>> {
+        let session_ids = request.session_ids;
         let db = self.lock_db()?;
         let mut statement = db.prepare_cached(
             "SELECT status, exit_code, started_at, ended_at FROM sessions WHERE id = ?1",
         )?;
-        let mut statuses = serde_json::Map::new();
+        let mut statuses = BTreeMap::new();
         for session_id in session_ids
             .into_iter()
             .filter(|id| !id.is_empty())
@@ -5202,31 +4808,35 @@ impl Core {
             if let Some((status, exit_code, started_at, ended_at)) = status {
                 statuses.insert(
                     session_id,
-                    json!({ "status": status, "exitCode": exit_code, "startedAt": started_at, "endedAt": ended_at }),
+                    SessionStatusDto {
+                        status,
+                        exit_code,
+                        started_at,
+                        ended_at,
+                    },
                 );
             }
         }
-        Ok(Value::Object(statuses))
+        Ok(statuses)
     }
 
-    fn session_transcript(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
+    fn session_transcript(
+        &self,
+        request: SessionTranscriptRequest,
+    ) -> Result<SessionTranscriptDto> {
+        let session_id = required(&request.session_id, "sessionId")?;
         let db = self.lock_db()?;
         let chunks = load_session_chunks(&db, session_id)?;
-        let text = if payload
-            .get("visible")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        let text = if request.visible.unwrap_or(false) {
             decode_visible_chunks(&chunks)
         } else {
             decode_chunks(&chunks)
         };
-        Ok(serde_json::to_value(SessionTranscriptDto {
+        Ok(SessionTranscriptDto {
             session_id: session_id.to_string(),
             text,
             chunk_count: chunks.len(),
-        })?)
+        })
     }
 
     fn session_transcript_page(
@@ -5262,36 +4872,38 @@ impl Core {
         search_session_history(&db, query)
     }
 
-    fn terminal_session_index(&self, payload: Value) -> Result<Value> {
-        let include_transcripts = payload
-            .get("includeTranscripts")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+    fn terminal_session_index(
+        &self,
+        request: TerminalSessionIndexRequest,
+    ) -> Result<TerminalSessionIndexDto> {
+        let include_transcripts = request.include_transcripts.unwrap_or(true);
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let db = self.lock_db()?;
             let nodes = load_canvas(&db, canvas_id)?.nodes;
             return Ok(terminal_session_index_from_nodes(
                 &nodes,
-                payload.get("query").and_then(Value::as_str),
+                request.query.as_deref(),
                 Some(&db),
                 include_transcripts,
             ));
         }
-        let nodes = payload
-            .get("nodes")
-            .cloned()
+
+        let nodes = request
+            .nodes
             .ok_or_else(|| anyhow!("payload.canvasId or payload.nodes is required"))?;
-        let nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
         Ok(terminal_session_index_from_nodes(
             &nodes,
-            payload.get("query").and_then(Value::as_str),
+            request.query.as_deref(),
             None,
             include_transcripts,
         ))
     }
 
-    fn terminal_transcripts_clear(&self, payload: Value) -> Result<Value> {
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+    fn terminal_transcripts_clear(
+        &self,
+        request: NodesRequest,
+    ) -> Result<TerminalTranscriptsClearDto> {
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let mut db = self.lock_db()?;
             let mut canvas = load_canvas(&db, canvas_id)?;
             let result = clear_persisted_terminal_transcripts_in_nodes(&mut canvas.nodes);
@@ -5300,33 +4912,31 @@ impl Core {
                 sync_canvas_nodes(&tx, canvas_id, canvas.nodes.clone())?;
                 tx.commit()?;
             }
-            return Ok(json!({
-                "nodes": canvas.nodes,
-                "terminalIds": result.terminal_ids,
-                "clearedChunks": result.cleared_chunks,
-            }));
+            return Ok(TerminalTranscriptsClearDto {
+                nodes: canvas.nodes,
+                terminal_ids: result.terminal_ids,
+                cleared_chunks: result.cleared_chunks,
+            });
         }
 
-        let nodes = payload
-            .get("nodes")
-            .cloned()
+        let mut nodes = request
+            .nodes
             .ok_or_else(|| anyhow!("payload.canvasId or payload.nodes is required"))?;
-        let mut nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
         let result = clear_persisted_terminal_transcripts_in_nodes(&mut nodes);
-        Ok(json!({
-            "nodes": nodes,
-            "terminalIds": result.terminal_ids,
-            "clearedChunks": result.cleared_chunks,
-        }))
+        Ok(TerminalTranscriptsClearDto {
+            nodes,
+            terminal_ids: result.terminal_ids,
+            cleared_chunks: result.cleared_chunks,
+        })
     }
 
-    fn terminal_session_mark_exited(&self, payload: Value) -> Result<Value> {
-        let session_id = required_str(&payload, "sessionId")?;
-        let marker = payload
-            .get("marker")
-            .and_then(Value::as_str)
-            .unwrap_or("pty -> process exited");
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+    fn terminal_session_mark_exited(
+        &self,
+        request: TerminalSessionExitedRequest,
+    ) -> Result<TerminalSessionExitedDto> {
+        let session_id = required(&request.session_id, "sessionId")?;
+        let marker = request.marker.as_deref().unwrap_or("pty -> process exited");
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let mut db = self.lock_db()?;
             let mut canvas = load_canvas(&db, canvas_id)?;
             let matched_node =
@@ -5336,28 +4946,29 @@ impl Core {
                 sync_canvas_nodes(&tx, canvas_id, canvas.nodes.clone())?;
                 tx.commit()?;
             }
-            return Ok(json!({
-                "nodes": canvas.nodes,
-                "matchedNode": matched_node,
-            }));
+            return Ok(TerminalSessionExitedDto {
+                nodes: canvas.nodes,
+                matched_node,
+            });
         }
 
-        let nodes = payload
-            .get("nodes")
-            .cloned()
+        let mut nodes = request
+            .nodes
             .ok_or_else(|| anyhow!("payload.canvasId or payload.nodes is required"))?;
-        let mut nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
         let matched_node = mark_terminal_session_exited_in_nodes(&mut nodes, session_id, marker);
-        Ok(json!({
-            "nodes": nodes,
-            "matchedNode": matched_node,
-        }))
+        Ok(TerminalSessionExitedDto {
+            nodes,
+            matched_node,
+        })
     }
 
-    fn terminal_pending_prompt_clear(&self, payload: Value) -> Result<Value> {
-        let node_id = required_str(&payload, "nodeId")?;
-        let pending_prompt_id = payload.get("pendingPromptId").and_then(Value::as_str);
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+    fn terminal_pending_prompt_clear(
+        &self,
+        request: TerminalPendingPromptRequest,
+    ) -> Result<TerminalPendingPromptDto> {
+        let node_id = required(&request.node_id, "nodeId")?;
+        let pending_prompt_id = request.pending_prompt_id.as_deref();
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let mut db = self.lock_db()?;
             let mut canvas = load_canvas(&db, canvas_id)?;
             let cleared_node =
@@ -5367,28 +4978,29 @@ impl Core {
                 sync_canvas_nodes(&tx, canvas_id, canvas.nodes.clone())?;
                 tx.commit()?;
             }
-            return Ok(json!({
-                "nodes": canvas.nodes,
-                "clearedNode": cleared_node,
-            }));
+            return Ok(TerminalPendingPromptDto {
+                nodes: canvas.nodes,
+                cleared_node,
+            });
         }
 
-        let nodes = payload
-            .get("nodes")
-            .cloned()
+        let mut nodes = request
+            .nodes
             .ok_or_else(|| anyhow!("payload.canvasId or payload.nodes is required"))?;
-        let mut nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
         let cleared_node = clear_pending_prompt_in_nodes(&mut nodes, node_id, pending_prompt_id);
-        Ok(json!({
-            "nodes": nodes,
-            "clearedNode": cleared_node,
-        }))
+        Ok(TerminalPendingPromptDto {
+            nodes,
+            cleared_node,
+        })
     }
 
-    fn terminal_transcript_append(&self, payload: Value) -> Result<Value> {
-        let node_id = required_str(&payload, "nodeId")?;
-        let marker = required_str(&payload, "marker")?;
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+    fn terminal_transcript_append(
+        &self,
+        request: TerminalTranscriptAppendRequest,
+    ) -> Result<TerminalTranscriptAppendDto> {
+        let node_id = required(&request.node_id, "nodeId")?;
+        let marker = required(&request.marker, "marker")?;
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let mut db = self.lock_db()?;
             let mut canvas = load_canvas(&db, canvas_id)?;
             let updated_node =
@@ -5398,39 +5010,30 @@ impl Core {
                 sync_canvas_nodes(&tx, canvas_id, canvas.nodes.clone())?;
                 tx.commit()?;
             }
-            return Ok(json!({
-                "nodes": canvas.nodes,
-                "updatedNode": updated_node,
-            }));
+            return Ok(TerminalTranscriptAppendDto {
+                nodes: canvas.nodes,
+                updated_node,
+            });
         }
 
-        let nodes = payload
-            .get("nodes")
-            .cloned()
+        let mut nodes = request
+            .nodes
             .ok_or_else(|| anyhow!("payload.canvasId or payload.nodes is required"))?;
-        let mut nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
         let updated_node = append_terminal_transcript_marker_in_nodes(&mut nodes, node_id, marker);
-        Ok(json!({
-            "nodes": nodes,
-            "updatedNode": updated_node,
-        }))
+        Ok(TerminalTranscriptAppendDto {
+            nodes,
+            updated_node,
+        })
     }
 
-    fn terminal_worktree_assign(&self, payload: Value) -> Result<Value> {
-        let cwd = required_str(&payload, "cwd")?;
-        let node_ids = payload
-            .get("nodeIds")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+    fn terminal_worktree_assign(
+        &self,
+        request: TerminalWorktreeAssignRequest,
+    ) -> Result<TerminalWorktreeAssignDto> {
+        let cwd = required(&request.cwd, "cwd")?;
+        let node_ids = request.node_ids.clone().unwrap_or_default();
 
-        if let Some(canvas_id) = payload.get("canvasId").and_then(Value::as_str) {
+        if let Some(canvas_id) = request.canvas_id.as_deref() {
             let mut db = self.lock_db()?;
             let mut canvas = load_canvas(&db, canvas_id)?;
             let assigned_ids = assign_terminal_worktree_in_nodes(&mut canvas.nodes, cwd, &node_ids);
@@ -5439,25 +5042,23 @@ impl Core {
                 sync_canvas_nodes(&tx, canvas_id, canvas.nodes.clone())?;
                 tx.commit()?;
             }
-            return Ok(json!({
-                "nodes": canvas.nodes,
-                "assignedIds": assigned_ids,
-            }));
+            return Ok(TerminalWorktreeAssignDto {
+                nodes: canvas.nodes,
+                assigned_ids,
+            });
         }
 
-        let nodes = payload
-            .get("nodes")
-            .cloned()
+        let mut nodes = request
+            .nodes
             .ok_or_else(|| anyhow!("payload.canvasId or payload.nodes is required"))?;
-        let mut nodes = serde_json::from_value::<Vec<CanvasNodeDto>>(nodes)?;
         let assigned_ids = assign_terminal_worktree_in_nodes(&mut nodes, cwd, &node_ids);
-        Ok(json!({
-            "nodes": nodes,
-            "assignedIds": assigned_ids,
-        }))
+        Ok(TerminalWorktreeAssignDto {
+            nodes,
+            assigned_ids,
+        })
     }
 
-    fn session_clear_transcripts(&self) -> Result<Value> {
+    fn session_clear_transcripts(&self, _: NoRequest) -> Result<usize> {
         let db = self.lock_db()?;
         let tx = db.unchecked_transaction()?;
         tx.execute("DELETE FROM session_chunks_fts", [])?;
@@ -5465,39 +5066,36 @@ impl Core {
         prune_completed_prompt_payloads(&tx, true)?;
         tx.commit()?;
         let _ = gc_image_attachments(&db, &self.paths.app_data_dir);
-        Ok(json!(deleted))
+        Ok(deleted)
     }
 
-    fn attachment_storage_status(&self) -> Result<Value> {
+    fn attachment_storage_status(&self, _: NoRequest) -> Result<AttachmentStorageStatus> {
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(image_attachment_storage_status(
-            &db,
-            &self.paths.app_data_dir,
-        )?)?)
+        image_attachment_storage_status(&db, &self.paths.app_data_dir)
     }
 
-    fn attachment_gc(&self) -> Result<Value> {
+    fn attachment_gc(&self, _: NoRequest) -> Result<AttachmentStorageStatus> {
         let db = self.lock_db()?;
-        Ok(serde_json::to_value(gc_image_attachments(
-            &db,
-            &self.paths.app_data_dir,
-        )?)?)
+        gc_image_attachments(&db, &self.paths.app_data_dir)
     }
 
-    fn usage_dashboard(&self, payload: Value) -> Result<Value> {
+    fn usage_dashboard(&self, request: UsageDashboardRequest) -> Result<UsageDashboard> {
         let db = self.lock_db()?;
-        query_usage_dashboard(&db, payload)
+        query_usage_dashboard(&db, request)
     }
 
-    fn usage_billing_override_set(&self, payload: Value) -> Result<Value> {
+    fn usage_billing_override_set(
+        &self,
+        request: UsageBillingOverrideRequest,
+    ) -> Result<UsageBillingOverrideDto> {
         let db = self.lock_db()?;
-        let result = set_usage_billing_override(&db, payload)?;
+        let result = set_usage_billing_override(&db, &request)?;
         self.events
             .emit("usage:updated", &json!({ "reason": "billing_override" }));
         Ok(result)
     }
 
-    fn usage_clear(&self) -> Result<Value> {
+    fn usage_clear(&self, _: NoRequest) -> Result<UsageClearDto> {
         let mut db = self.lock_db()?;
         let result = clear_usage_data(&mut db)?;
         self.events
@@ -5505,31 +5103,36 @@ impl Core {
         Ok(result)
     }
 
-    fn state_backup_export(&self, payload: Value) -> Result<Value> {
-        let destination = PathBuf::from(required_str(&payload, "path")?);
+    fn state_backup_export(&self, request: PathRequest) -> Result<StateBackupDto> {
+        let destination = PathBuf::from(required(&request.path, "path")?);
         let db = self.lock_db()?;
         export_database_backup(&db, &self.paths.db_path(), &destination)?;
-        Ok(json!({ "path": destination }))
+        Ok(StateBackupDto { path: destination })
     }
 
-    fn state_bundle_command(&self, command: &str, payload: Value) -> Result<Value> {
-        let path = PathBuf::from(required_str(&payload, "path")?);
-        let result = match command {
-            "state_bundle_export" => {
-                let db = self.lock_db()?;
-                state_backup::export_bundle(&db, &self.paths.app_data_dir, &path)?
-            }
-            "state_bundle_restore" => state_backup::stage_restore(
-                &path,
-                required_str(&payload, "fingerprint")?,
-                &self.paths.app_data_dir,
-            )?,
-            _ => state_backup::preview_bundle(&path)?,
-        };
-        Ok(serde_json::to_value(result)?)
+    fn state_bundle_export(&self, request: PathRequest) -> Result<BackupPreview> {
+        let path = PathBuf::from(required(&request.path, "path")?);
+        let db = self.lock_db()?;
+        state_backup::export_bundle(&db, &self.paths.app_data_dir, &path)
     }
 
-    fn settings_export(&self) -> Result<Value> {
+    fn state_bundle_preview(&self, request: PathRequest) -> Result<BackupPreview> {
+        state_backup::preview_bundle(Path::new(required(&request.path, "path")?))
+    }
+
+    fn state_bundle_restore(&self, request: StateBundleRestoreRequest) -> Result<BackupPreview> {
+        state_backup::stage_restore(
+            Path::new(required(&request.path, "path")?),
+            required(&request.fingerprint, "fingerprint")?,
+            &self.paths.app_data_dir,
+        )
+    }
+
+    fn state_bundle_status(&self, _: NoRequest) -> Result<RestoreStatusDto> {
+        Ok(state_backup::restore_status(&self.paths.app_data_dir))
+    }
+
+    fn settings_export(&self, _: NoRequest) -> Result<SettingsDocument> {
         let db = self.lock_db()?;
         let mut stmt = db.prepare("SELECT key, value_json FROM settings ORDER BY key ASC")?;
         let rows = stmt.query_map([], |row| {
@@ -5563,10 +5166,11 @@ impl Core {
                 "adapters": adapters,
             }),
         );
-        Ok(Value::Object(map))
+        Ok(SettingsDocument(Value::Object(map)))
     }
 
-    fn settings_import(&self, payload: Value) -> Result<Value> {
+    fn settings_import(&self, request: SettingsDocument) -> Result<()> {
+        let payload = request.0;
         let adapter_payload = settings_adapter_payload(&payload).cloned();
         let theme_payload = settings_theme_payload(&payload).cloned();
         let payload = unwrap_settings_payload(payload);
@@ -5624,48 +5228,44 @@ impl Core {
                 }
             }
         }
-        Ok(Value::Null)
+        Ok(())
     }
 
-    fn updater_platform(&self) -> Result<Value> {
-        Ok(serde_json::to_value(current_updater_platform())?)
+    fn updater_platform(&self, _: NoRequest) -> Result<UpdaterPlatformDto> {
+        Ok(current_updater_platform())
     }
 
-    fn updater_status(&self) -> Result<Value> {
-        Ok(serde_json::to_value(UpdaterStatusDto {
+    fn updater_status(&self, _: NoRequest) -> Result<UpdaterStatusDto> {
+        Ok(UpdaterStatusDto {
             current_version: self.version.clone(),
             platform: current_updater_platform(),
             checked_at: now(),
             update: None,
             message: "Updates have not been checked yet.".to_string(),
-        })?)
+        })
     }
 
-    fn updater_check(&self) -> Result<Value> {
-        Ok(serde_json::to_value(self.check_for_update_status()?)?)
+    fn updater_check(&self, _: NoRequest) -> Result<UpdaterStatusDto> {
+        self.check_for_update_status()
     }
 
-    fn updater_download(&self) -> Result<Value> {
+    fn updater_download(&self, _: NoRequest) -> Result<UpdaterDownloadDto> {
         let status = self.check_for_update_status()?;
         let update = status
             .update
             .ok_or_else(|| anyhow!("No update is available."))?;
-        Ok(serde_json::to_value(self.download_update(&update)?)?)
+        self.download_update(&update)
     }
 
-    fn updater_recovery_error(&self) -> Result<Value> {
+    fn updater_recovery_error(&self, _: NoRequest) -> Result<Option<String>> {
         let marker = self.paths.update_dir.join(UPDATE_RECOVERY_ERROR_FILE);
         if !marker.is_file() {
-            return Ok(Value::Null);
+            return Ok(None);
         }
         let message = fs::read_to_string(&marker)?;
         fs::remove_file(marker)?;
         let message = message.trim().trim_start_matches('\u{feff}');
-        Ok(if message.is_empty() {
-            Value::Null
-        } else {
-            Value::String(message.to_string())
-        })
+        Ok((!message.is_empty()).then(|| message.to_string()))
     }
 
     fn check_for_update_status(&self) -> Result<UpdaterStatusDto> {
@@ -5816,36 +5416,33 @@ impl Core {
                 == Some(std::ffi::OsStr::new("1"))
     }
 
-    fn browser_detect_local_preview_urls(&self, payload: Value) -> Result<Value> {
-        let mut text = payload
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if let Some(chunks) = payload.get("chunks").and_then(Value::as_array) {
-            for chunk in chunks.iter().filter_map(Value::as_str) {
+    fn browser_detect_local_preview_urls(
+        &self,
+        request: PreviewUrlsRequest,
+    ) -> Result<Vec<String>> {
+        let mut text = request.text.as_deref().unwrap_or_default().to_string();
+        {
+            for chunk in request.chunks.iter().flatten() {
                 if !text.is_empty() {
                     text.push('\n');
                 }
                 text.push_str(chunk);
             }
         }
-        Ok(json!(detect_local_preview_urls(&text)))
+        Ok(detect_local_preview_urls(&text))
     }
 
-    fn intent_parse(&self, payload: Value) -> Result<Value> {
-        Ok(serde_json::to_value(parse_intent(
-            serde_json::from_value::<IntentParseRequest>(unwrap_payload(payload, "req"))?,
-        ))?)
+    fn intent_parse(&self, request: Req<IntentParseRequest>) -> Result<ParsedIntentDto> {
+        Ok(parse_intent(request.req))
     }
 
-    fn intent_execute(&self, payload: Value) -> Result<Value> {
-        let req = serde_json::from_value::<IntentExecuteRequest>(unwrap_payload(payload, "req"))?;
+    fn intent_execute(&self, request: Req<IntentExecuteRequest>) -> Result<IntentResultDto> {
+        let req = request.req;
         if req.intent.requires_confirmation && !req.approved {
-            return Ok(serde_json::to_value(IntentResultDto {
+            return Ok(IntentResultDto {
                 ok: false,
                 message: "Intent requires confirmation.".to_string(),
-            })?);
+            });
         }
         if let Some(assignments) = req
             .intent
@@ -5864,28 +5461,30 @@ impl Core {
             })?;
             self.events
                 .emit("orchestrator:route", &serde_json::to_value(&result)?);
-            return Ok(serde_json::to_value(IntentResultDto {
+            return Ok(IntentResultDto {
                 ok: result.ok,
                 message: result.message,
-            })?);
+            });
         }
-        Ok(serde_json::to_value(IntentResultDto {
+        Ok(IntentResultDto {
             ok: true,
             message: "Intent contains only shell-handled actions.".to_string(),
-        })?)
+        })
     }
 
-    fn orchestrator_route(&self, payload: Value) -> Result<Value> {
-        let req =
-            serde_json::from_value::<OrchestratorRouteRequest>(unwrap_payload(payload, "req"))?;
+    fn orchestrator_route(
+        &self,
+        request: Req<OrchestratorRouteRequest>,
+    ) -> Result<OrchestratorRouteResultDto> {
+        let req = request.req;
         let result = self.execute_orchestrator_route(req)?;
         self.events
             .emit("orchestrator:route", &serde_json::to_value(&result)?);
-        Ok(serde_json::to_value(result)?)
+        Ok(result)
     }
 
-    fn route_preview(&self, payload: Value) -> Result<Value> {
-        let req = serde_json::from_value::<RouteRequest>(unwrap_payload(payload, "req"))?;
+    fn route_preview(&self, request: Req<RouteRequest>) -> Result<RoutePreviewDto> {
+        let req = request.req;
         validate_route_request(&req)?;
         let route_req = route_orchestrator_request(&req, false);
         let result = self.execute_orchestrator_route(route_req)?;
@@ -5925,7 +5524,7 @@ impl Core {
             .into_iter()
             .collect();
         writes.sort();
-        Ok(serde_json::to_value(RoutePreviewDto {
+        Ok(RoutePreviewDto {
             preview_id,
             confirmation_token,
             message: result.message,
@@ -5934,11 +5533,11 @@ impl Core {
             writes,
             targets,
             requires_confirmation: true,
-        })?)
+        })
     }
 
-    fn route_execute(&self, payload: Value) -> Result<Value> {
-        let req = serde_json::from_value::<RouteRequest>(unwrap_payload(payload, "req"))?;
+    fn route_execute(&self, request: Req<RouteRequest>) -> Result<RouteExecuteDto> {
+        let req = request.req;
         validate_route_request(&req)?;
         let token = req
             .confirmation_token
@@ -5987,12 +5586,12 @@ impl Core {
                 reason: route.reason.clone(),
             })
             .collect();
-        Ok(serde_json::to_value(RouteExecuteDto {
+        Ok(RouteExecuteDto {
             ok: result.ok,
             message: result.message,
             delivered_count,
             targets,
-        })?)
+        })
     }
 
     fn route_target_previews(
@@ -6040,20 +5639,18 @@ impl Core {
                             "Prompt delivered by wheeljack.",
                             route.task_id.as_deref().or(req.task_id.as_deref()),
                         )?;
-                        if prepared.get("wrapped").and_then(Value::as_bool) == Some(true) {
-                            if let Some(board) = prepared.get("board") {
-                                if let Some(path) = board.get("tasksPath").and_then(Value::as_str) {
-                                    writes.push(format!("file:{path}"));
-                                }
-                                if let Some(path) = board.get("agentsPath").and_then(Value::as_str)
-                                {
-                                    writes.push(format!(
-                                        "file:{}",
-                                        PathBuf::from(path)
-                                            .join(format!("{}.ndjson", route_log_file_stem(&title)))
-                                            .to_string_lossy()
-                                    ));
-                                }
+                        if prepared.wrapped {
+                            let board = &prepared.board;
+                            if let Some(path) = board.get("tasksPath").and_then(Value::as_str) {
+                                writes.push(format!("file:{path}"));
+                            }
+                            if let Some(path) = board.get("agentsPath").and_then(Value::as_str) {
+                                writes.push(format!(
+                                    "file:{}",
+                                    PathBuf::from(path)
+                                        .join(format!("{}.ndjson", route_log_file_stem(&title)))
+                                        .to_string_lossy()
+                                ));
                             }
                         }
                     }
@@ -6078,9 +5675,11 @@ impl Core {
             .collect()
     }
 
-    fn session_event_append(&self, payload: Value) -> Result<Value> {
-        let req =
-            serde_json::from_value::<SessionEventAppendRequest>(unwrap_payload(payload, "req"))?;
+    fn session_event_append(
+        &self,
+        request: Req<SessionEventAppendRequest>,
+    ) -> Result<ActivityEventDto> {
+        let req = request.req;
         if req.session_id.trim().is_empty() || req.kind.trim().is_empty() {
             bail!("sessionId and kind are required");
         }
@@ -6116,34 +5715,28 @@ impl Core {
             )?;
             (event_id, seq, created_at, node_id, node_title, adapter_id)
         };
-        let event = json!({
-            "id": event_id,
-            "sessionId": req.session_id,
-            "seq": seq,
-            "kind": req.kind,
-            "status": req.status,
-            "message": req.message,
-            "payload": req.payload,
-            "isRead": false,
-            "createdAt": created_at,
-            "nodeId": node_id,
-            "nodeTitle": node_title,
-            "adapterId": adapter_id
-        });
-        self.events.emit("activity:event", &event);
+        let event = ActivityEventDto {
+            id: event_id,
+            session_id: req.session_id,
+            seq,
+            kind: req.kind,
+            status: req.status,
+            message: req.message,
+            payload: req.payload,
+            is_read: false,
+            created_at,
+            node_id,
+            node_title,
+            adapter_id,
+        };
+        self.events
+            .emit("activity:event", &serde_json::to_value(&event)?);
         Ok(event)
     }
 
-    fn activity_list(&self, payload: Value) -> Result<Value> {
-        let limit = payload
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(100)
-            .clamp(1, 200) as i64;
-        let unread_only = payload
-            .get("unreadOnly")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    fn activity_list(&self, request: ActivityListRequest) -> Result<Vec<ActivityEventDto>> {
+        let limit = request.limit.unwrap_or(100).clamp(1, 200) as i64;
+        let unread_only = request.unread_only.unwrap_or(false);
         let db = self.lock_db()?;
         let mut stmt = db.prepare(
             "SELECT e.id, e.session_id, e.seq, e.kind, e.status, e.message,
@@ -6158,80 +5751,70 @@ impl Core {
         )?;
         let rows = stmt.query_map(params![i64::from(unread_only), limit], |row| {
             let payload_json = row.get::<_, String>(6)?;
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "sessionId": row.get::<_, String>(1)?,
-                "seq": row.get::<_, i64>(2)?,
-                "kind": row.get::<_, String>(3)?,
-                "status": row.get::<_, String>(4)?,
-                "message": row.get::<_, String>(5)?,
-                "payload": serde_json::from_str::<Value>(&payload_json).unwrap_or_else(|_| json!({})),
-                "isRead": row.get::<_, i64>(7)? != 0,
-                "createdAt": row.get::<_, String>(8)?,
-                "nodeId": row.get::<_, String>(9)?,
-                "nodeTitle": row.get::<_, String>(10)?,
-                "adapterId": row.get::<_, String>(11)?
-            }))
+            Ok(ActivityEventDto {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                seq: row.get(2)?,
+                kind: row.get(3)?,
+                status: row.get(4)?,
+                message: row.get(5)?,
+                payload: serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({})),
+                is_read: row.get::<_, i64>(7)? != 0,
+                created_at: row.get(8)?,
+                node_id: row.get(9)?,
+                node_title: row.get(10)?,
+                adapter_id: row.get(11)?,
+            })
         })?;
-        Ok(Value::Array(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    fn activity_mark_read(&self, payload: Value) -> Result<Value> {
+    fn activity_mark_read(&self, request: ActivityMarkReadRequest) -> Result<UpdatedCountDto> {
         let db = self.lock_db()?;
-        let updated = if payload.get("all").and_then(Value::as_bool).unwrap_or(false) {
+        let updated = if request.all.unwrap_or(false) {
             db.execute(
                 "UPDATE session_events SET is_read = 1 WHERE is_read = 0",
                 [],
             )?
         } else {
-            let event_id = payload
-                .get("eventId")
-                .and_then(Value::as_i64)
+            let event_id = request
+                .event_id
                 .ok_or_else(|| anyhow!("payload.eventId or payload.all is required"))?;
             db.execute(
                 "UPDATE session_events SET is_read = 1 WHERE id = ?1",
                 params![event_id],
             )?
         };
-        Ok(json!({ "updated": updated }))
+        Ok(UpdatedCountDto { updated })
     }
 
-    fn activity_clear(&self) -> Result<Value> {
+    fn activity_clear(&self, _: NoRequest) -> Result<DeletedCountDto> {
         let deleted = self.lock_db()?.execute("DELETE FROM session_events", [])?;
-        Ok(json!({ "deleted": deleted }))
+        Ok(DeletedCountDto { deleted })
     }
 
-    fn orchestrator_harness_prompt(&self, payload: Value) -> Result<Value> {
-        Ok(json!(build_orchestrator_harness_prompt(&payload)))
+    fn orchestrator_harness_prompt(&self, request: OrchestratorHarnessRequest) -> Result<String> {
+        Ok(build_orchestrator_harness_prompt(&request))
     }
 
-    fn orchestrator_tool_plan_parse(&self, payload: Value) -> Result<Value> {
-        let text = payload
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let request_id = payload
-            .get("requestId")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        Ok(json!(parse_local_orchestrator_tool_plans(text, request_id)))
+    fn orchestrator_tool_plan_parse(&self, request: ToolPlanParseRequest) -> Result<Vec<Value>> {
+        let text = request.text.as_deref().unwrap_or_default();
+        let request_id = request.request_id.as_deref().unwrap_or_default();
+        Ok(parse_local_orchestrator_tool_plans(text, request_id))
     }
 
-    fn orchestrator_tool_plan_intent(&self, payload: Value) -> Result<Value> {
-        let plan = payload.get("plan").cloned().unwrap_or_else(|| json!({}));
-        let transcript = payload
-            .get("transcript")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let source = payload
-            .get("source")
-            .and_then(Value::as_str)
-            .unwrap_or("local-planner");
+    fn orchestrator_tool_plan_intent(
+        &self,
+        request: ToolPlanIntentRequest,
+    ) -> Result<Option<ParsedIntentDto>> {
+        let plan = request.plan.clone().unwrap_or_else(|| json!({}));
+        let transcript = request.transcript.as_deref().unwrap_or_default();
+        let source = request.source.as_deref().unwrap_or("local-planner");
         let intent = planner_tool_plan_to_intent(&plan, transcript, source);
         if intent.actions.is_empty() {
-            Ok(Value::Null)
+            Ok(None)
         } else {
-            Ok(serde_json::to_value(intent)?)
+            Ok(Some(intent))
         }
     }
 
@@ -6275,16 +5858,17 @@ impl Core {
                 route.reason = Some("target has no recorded session".to_string());
                 continue;
             };
-            match self.session_prompt_send(json!({
-                "sessionId": session_id,
-                "nodeId": route.node_id,
-                "adapterId": route.adapter_id,
-                "prompt": route.prompt,
-                "terminalText": route.recent_context,
-                "canvasId": req.canvas_id.as_deref(),
-                "workspacePath": workspace_path.as_str(),
-                "taskId": route.task_id.as_deref().or(req.task_id.as_deref())
-            })) {
+            match self.session_prompt_send(SessionPromptSendRequest {
+                session_id: session_id.to_string(),
+                node_id: route.node_id.clone(),
+                adapter_id: route.adapter_id.clone(),
+                prompt: Some(route.prompt.clone()),
+                terminal_text: Some(route.recent_context.clone()),
+                canvas_id: req.canvas_id.clone(),
+                workspace_path: Some(workspace_path.clone()),
+                task_id: route.task_id.clone().or_else(|| req.task_id.clone()),
+                ..SessionPromptSendRequest::default()
+            }) {
                 Ok(_) => {
                     route.delivered = true;
                     if let Err(error) = self
@@ -6755,12 +6339,11 @@ fn required_field<'a>(value: &'a str, key: &str) -> Result<&'a str> {
     Ok(value)
 }
 
-fn required_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str> {
-    payload
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow!("payload.{key} is required"))
+fn required<'a>(value: &'a str, key: &str) -> Result<&'a str> {
+    if value.is_empty() {
+        bail!("payload.{key} is required");
+    }
+    Ok(value)
 }
 
 fn running_adapter_ids(db: &Connection) -> Result<HashSet<String>> {
@@ -6790,36 +6373,14 @@ fn validate_agent_profile_values(
 }
 
 fn optional_agent_profile_value(
-    payload: &Value,
+    value: Option<&str>,
     key: &str,
     max_len: usize,
 ) -> Result<Option<String>> {
-    match payload.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if safe_agent_token(value, max_len) => Ok(Some(value.clone())),
-        _ => bail!("invalid agent {key}"),
-    }
-}
-
-fn payload_string_array(payload: &Value, key: &str) -> Vec<String> {
-    payload
-        .get(key)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn unwrap_payload(payload: Value, key: &str) -> Value {
-    if let Some(value) = payload.get(key).cloned() {
-        value
-    } else {
-        payload
+    match value {
+        None => Ok(None),
+        Some(value) if safe_agent_token(value, max_len) => Ok(Some(value.to_string())),
+        Some(_) => bail!("invalid agent {key}"),
     }
 }
 

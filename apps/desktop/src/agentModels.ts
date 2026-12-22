@@ -29,7 +29,7 @@ export function loadAgentModels(adapterId: string, cwd?: string): Promise<AgentM
   if (cached) return Promise.resolve(cached);
   const pending = agentModelRequests.get(key);
   if (pending) return pending;
-  const request = callCore<AgentModelCatalog>("agent_models_list", { adapterId, cwd })
+  const request = callCore("agent_models_list", { adapterId, cwd })
     .then((catalog) => {
       if (!catalog.models.length) throw new Error("No models were discovered. Retry after the adapter is ready.");
       try {

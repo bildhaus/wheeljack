@@ -206,7 +206,6 @@ fn render() -> String {
         ]
     );
     let typed = crate::typed_commands::typed_command_signatures(&bindings_config(), &mut collector);
-    let untyped = untyped_commands(&typed);
 
     let mut output = String::from(
         "// Generated from the Rust wire types by crates/wheeljack-core/src/tests/bindings.rs.\n\
@@ -214,7 +213,7 @@ fn render() -> String {
          //   WHEELJACK_UPDATE_BINDINGS=1 cargo test -p wheeljack-core typescript_bindings\n",
     );
     output.push_str(
-        "\n/** Core commands with a typed request and response (`typed_commands.rs`). */\n\
+        "\n/** Every core command with its request and response (`typed_commands.rs`). */\n\
          export type CoreCommands = {\n",
     );
     for (name, request, response) in &typed {
@@ -223,71 +222,12 @@ fn render() -> String {
         ));
     }
     output.push_str("};\n");
-    output.push_str(
-        "\n/** Core commands whose payload and response are not typed yet. */\n\
-         export type UntypedCoreCommand =\n",
-    );
-    for name in &untyped {
-        output.push_str(&format!("  | \"{name}\"\n"));
-    }
-    output.truncate(output.trim_end().len());
-    output.push_str(";\n");
     for declaration in collector.declarations.values() {
         output.push('\n');
         output.push_str(declaration.trim_end());
         output.push('\n');
     }
     output
-}
-
-/// The commands still handled by the untyped `match` in `Core::dispatch`, read
-/// from its source: the arms are string literals, so there is no table to ask.
-fn untyped_commands(typed: &[(&'static str, String, String)]) -> Vec<String> {
-    // A Windows checkout compiles the source in with CRLF line endings.
-    let source = include_str!("../lib.rs").replace("\r\n", "\n");
-    let start = source
-        .find("fn dispatch(&self, command: &str, payload: Value)")
-        .expect("Core::dispatch");
-    let body = &source[start..];
-    let end = body.find("\n    }\n").expect("end of Core::dispatch");
-    let mut commands = Vec::new();
-    for line in body[..end].lines() {
-        // Match arms sit exactly one level inside the `match`.
-        let Some(arm) = line.strip_prefix("            \"") else {
-            continue;
-        };
-        let Some((names, _)) = arm.split_once("=>") else {
-            continue;
-        };
-        // An arm may carry a guard: `"smoke_slow" if self.test_mode => ...`.
-        let names = names.split(" if ").next().unwrap_or(names);
-        for name in names.split('|') {
-            let name = name.trim().trim_matches('"');
-            assert!(
-                !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
-                "unexpected dispatch arm: {line}"
-            );
-            commands.push(name.to_string());
-        }
-    }
-    commands.sort();
-    let before = commands.len();
-    commands.dedup();
-    assert!(before == commands.len(), "a command is dispatched twice");
-    assert!(
-        commands.len() > 100,
-        "dispatch arms were not found; did the match move?"
-    );
-    for (name, _, _) in typed {
-        assert!(
-            !commands.iter().any(|command| command == name),
-            "`{name}` is both a typed command and an arm of the untyped match"
-        );
-    }
-    commands
 }
 
 fn bindings_path() -> PathBuf {

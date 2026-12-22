@@ -1,7 +1,7 @@
 // Builders for wire objects in tests. The core always sends every non-optional
 // field, with `null` where a value is absent; these fill those in so a test only
 // states what it is about.
-import type { AdapterProbe, CoordinationEvent, LifecycleRun, PromptDelivery } from "./types";
+import type { AdapterProbe, LifecycleRun, PromptDelivery } from "./types";
 
 type Absent<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
 type PromptPayload = NonNullable<PromptDelivery["payload"]>;
@@ -10,12 +10,6 @@ export function adapterProbe(
   probe: Absent<AdapterProbe, "executablePath" | "version" | "protocol" | "docsUrl" | "repairCommand">,
 ): AdapterProbe {
   return { executablePath: null, version: null, protocol: null, docsUrl: null, repairCommand: null, ...probe };
-}
-
-export function coordinationEvent(
-  event: Absent<CoordinationEvent, "taskId" | "note" | "handoff" | "runId" | "progress">,
-): CoordinationEvent {
-  return { taskId: null, note: null, handoff: null, runId: null, progress: null, ...event };
 }
 
 export function promptPayload(

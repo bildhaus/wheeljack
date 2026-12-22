@@ -3,18 +3,7 @@ import { useMemo, useState } from "react";
 import Markdown from "react-markdown";
 import { AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./components/ui/alert-dialog";
 import { FileCode2 } from "./SargamIcon";
-import type { ProjectDocumentKind, ProjectDocumentWrite, ProjectDocumentWritePreview } from "./types";
-
-export function projectDocumentName(kind: ProjectDocumentKind): string {
-  return `${kind.toUpperCase()}.md`;
-}
-
-export interface PendingDocumentWrite {
-  title: string;
-  projectPath: string;
-  writes: ProjectDocumentWrite[];
-  preview: ProjectDocumentWritePreview;
-}
+import { type PendingDocumentWrite, projectDocumentName } from "./shell/projectDocuments";
 
 export type ProjectDocumentDiffLine = {
   kind: "added" | "removed" | "context" | "hunk";

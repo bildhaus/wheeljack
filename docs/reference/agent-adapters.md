@@ -136,7 +136,7 @@ drops any result older than the runtime it already holds.
 ## Launch configuration
 
 The shell composes launch arguments through `agentLaunchArgs`, `agentLaunchConfig`, and
-`agentProjectAccessConfig` in `App.tsx`. Project access maps to each agent's own
+`agentProjectAccessConfig` in `agentSettings.ts`. Project access maps to each agent's own
 permission vocabulary — `approvalPolicy` and `sandbox` — so "full access" means the same
 thing to the user regardless of which agent is running. Changing a profile field marks the
 adapter stale so the next launch re-verifies instead of reusing a stale probe.

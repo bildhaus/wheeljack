@@ -7,12 +7,18 @@ import "@fontsource-variable/open-sans/wght.css";
 import "@fontsource-variable/jetbrains-mono/wght.css";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { App } from "./App";
+import { AppErrorFallback, ErrorBoundary } from "./ErrorBoundary";
+import { installShellErrorLogging } from "./shellErrors";
 import "./styles.css";
+
+installShellErrorLogging();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <TooltipProvider delayDuration={300}>
-      <App />
-    </TooltipProvider>
+    <ErrorBoundary source="app" fallback={(error) => <AppErrorFallback error={error} />}>
+      <TooltipProvider delayDuration={300}>
+        <App />
+      </TooltipProvider>
+    </ErrorBoundary>
   </StrictMode>,
 );

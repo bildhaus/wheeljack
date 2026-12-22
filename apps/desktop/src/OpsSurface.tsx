@@ -65,10 +65,14 @@ import type { ActivityEvent, AgentAutonomyPolicy, CanvasNode, BotSnapshot, OpsCa
 
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import { ProjectEmptyState, reviewPolicyLabels, formatTime, DevToolsContextItem, ReviewPolicyOptions, WorkerReportedChecks, formatOpsElapsed, formatOpsRelative, humanizeFloorAttentionDetail, opsCanReturnDirectlyToReady, opsActionTitle, taskWorkspaceLabel, opsCardDisplayStatus, Empty, beginHorizontalResize, normalizeFloorRailWidth, FLOOR_RAIL_MIN_WIDTH, FLOOR_RAIL_MAX_WIDTH, FLOOR_RAIL_DEFAULT_WIDTH, type PendingOpsAction, type OpsPage } from "./ParitySurfaces";
+import { ProjectEmptyState, reviewPolicyLabels, formatTime, DevToolsContextItem, WorkerReportedChecks, formatOpsElapsed, formatOpsRelative, humanizeFloorAttentionDetail, opsCanReturnDirectlyToReady, opsActionTitle, taskWorkspaceLabel, opsCardDisplayStatus, Empty, beginHorizontalResize, normalizeFloorRailWidth, FLOOR_RAIL_MIN_WIDTH, FLOOR_RAIL_MAX_WIDTH, FLOOR_RAIL_DEFAULT_WIDTH, type PendingOpsAction, type OpsPage } from "./ParitySurfaces";
 
 type OpsTaskEditablePatch = Partial<Pick<OpsCard, "title" | "detail" | "definitionOfDone" | "constraints" | "verificationCommand" | "reviewPolicy" | "workerAdapterId">>;
 const OpsArchiveDialogs = lazy(() => import("./OpsArchiveDialogs"));
+
+function ReviewPolicyOptions() {
+  return <>{Object.entries(reviewPolicyLabels).map(([value, label]) => <SelectItem value={value} key={value}>{label}</SelectItem>)}</>;
+}
 
 function InspectorChecks({ card }: { card: OpsCard }) {
   const run = card.verificationRun;

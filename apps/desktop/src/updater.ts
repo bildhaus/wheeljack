@@ -15,8 +15,6 @@ export type UpdateStatus =
 
 export type UpdateInfo = Wire.UpdateInfoDto;
 
-type UpdateCheck = Pick<Wire.UpdaterStatusDto, "currentVersion" | "update" | "message">;
-
 export type UpdateDownload = Wire.UpdaterDownloadDto;
 
 export interface UpdateProgress {
@@ -192,7 +190,7 @@ export function useUpdater(
   const downloadNow = useCallback(async () => {
     commit((current) => ({ ...current, status: "downloading", error: undefined, progress: undefined }));
     try {
-      const downloaded = await callCore<UpdateDownload>("updater_download", {});
+      const downloaded = await callCore("updater_download", {});
       commit((current) => ({
         ...current,
         status: "ready",
@@ -221,7 +219,7 @@ export function useUpdater(
       }
       commit((current) => ({ ...current, status: "checking", error: undefined, progress: undefined }));
       try {
-        const checked = await callCore<UpdateCheck>("updater_check", {});
+        const checked = await callCore("updater_check", {});
         const checkedAt = Date.now();
         commit((current) => ({
           ...current,
@@ -258,7 +256,7 @@ export function useUpdater(
     startupVersionRef.current = currentVersion;
     const normalized = normalizeUpdateState(stateRef.current, currentVersion);
     commit(normalized);
-    void callCore<string | null>("updater_recovery_error", {})
+    void callCore("updater_recovery_error", {})
       .then((recoveryError) => {
         if (recoveryError) {
           commit((current) => ({

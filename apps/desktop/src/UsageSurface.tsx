@@ -190,7 +190,7 @@ export function UsageSurface({
     setBusy(true);
     setError("");
     try {
-      const next = await callCore<UsageDashboard>("usage_dashboard", {
+      const next = await callCore("usage_dashboard", {
         ...query,
         ...(cursor ? { sessionCursor: cursor } : {}),
       });
