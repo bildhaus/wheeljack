@@ -686,7 +686,8 @@ pub(crate) struct PreparedAdapterProbe {
     launch_fingerprint: String,
 }
 
-#[cfg(test)]
+// Only the orchestrator tests need this, and they run shell-script agents.
+#[cfg(all(test, unix))]
 impl PreparedAdapterProbe {
     pub(crate) fn launch_fingerprint(&self) -> &str {
         &self.launch_fingerprint
